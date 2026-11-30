@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
+import android.provider.Settings
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -41,6 +42,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
@@ -104,6 +108,7 @@ import com.example.player.PlayableItem
 import com.example.player.PlayerGestureUtils
 import com.example.player.PlayerResizeMode
 import com.example.player.TapZone
+import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
 import com.example.player.inferFormatLabel
 import kotlin.math.roundToInt
@@ -133,8 +138,14 @@ fun PlayerScreen(
   val configuration = LocalConfiguration.current
   val isInspectionMode = LocalInspectionMode.current
 
+  val initialWindowBrightness =
+    remember(activity) { activity?.window?.attributes?.screenBrightness ?: -1f }
+
   val handleExit: () -> Unit = {
     activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    activity?.window?.let { win ->
+      win.attributes = win.attributes.apply { screenBrightness = initialWindowBrightness }
+    }
     onBack()
   }
 
@@ -143,6 +154,9 @@ fun PlayerScreen(
   DisposableEffect(activity) {
     onDispose {
       activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      activity?.window?.let { win ->
+        win.attributes = win.attributes.apply { screenBrightness = initialWindowBrightness }
+      }
     }
   }
 
@@ -152,10 +166,16 @@ fun PlayerScreen(
   }
 
   val safeStartIndex = startIndex.coerceIn(0, playlist.lastIndex)
+  val playlistSignature =
+    remember(playlist) { playlist.map { it.uri.toString() to it.displayName }.hashCode() }
+  var hasInitializedPlayback by
+    rememberSaveable(safeStartIndex, playlist.size, playlistSignature) { mutableStateOf(false) }
   var currentIndex by
-    rememberSaveable(safeStartIndex, playlist.size) { mutableIntStateOf(safeStartIndex) }
+    rememberSaveable(safeStartIndex, playlist.size, playlistSignature) {
+      mutableIntStateOf(safeStartIndex)
+    }
   var savedPositionMs by
-    rememberSaveable(safeStartIndex, playlist.size) { mutableLongStateOf(0L) }
+    rememberSaveable(safeStartIndex, playlist.size, playlistSignature) { mutableLongStateOf(0L) }
   var hasPlaybackError by remember(playlist, safeStartIndex) { mutableStateOf(false) }
   var isVideoPlaybackActive by remember { mutableStateOf(false) }
   var isPlaying by remember { mutableStateOf(false) }
@@ -191,6 +211,11 @@ fun PlayerScreen(
   var volumeRatio by remember { mutableFloatStateOf(0.5f) }
   var volumeHideToken by remember { mutableIntStateOf(0) }
 
+  var brightnessOverlayVisible by remember { mutableStateOf(false) }
+  var isBrightnessDragging by remember { mutableStateOf(false) }
+  var brightnessRatio by remember { mutableFloatStateOf(0.5f) }
+  var brightnessHideToken by remember { mutableIntStateOf(0) }
+
   val bumpControlsTimer: () -> Unit = {
     if (!isLocked) {
       controlsVisible = true
@@ -219,12 +244,19 @@ fun PlayerScreen(
   if (activePlayer != null) {
     LaunchedEffect(activePlayer, playlist, safeStartIndex) {
       val mediaItems = playlist.map { buildExoMediaItem(it) }
-      val resumeIndex = currentIndex.coerceIn(0, mediaItems.lastIndex)
-      val resumePos = if (savedPositionMs > 0L) savedPositionMs else C.TIME_UNSET
+      val targetIndex =
+        if (!hasInitializedPlayback) safeStartIndex else currentIndex.coerceIn(0, mediaItems.lastIndex)
+      val targetPosMs = if (!hasInitializedPlayback) 0L else savedPositionMs.coerceAtLeast(0L)
       hasPlaybackError = false
-      activePlayer.setMediaItems(mediaItems, resumeIndex, resumePos)
+      currentIndex = targetIndex
+      activePlayer.setMediaItems(mediaItems, targetIndex, targetPosMs)
+      activePlayer.seekToDefaultPosition(targetIndex)
+      if (targetPosMs > 0L) {
+        activePlayer.seekTo(targetIndex, targetPosMs)
+      }
       activePlayer.prepare()
       activePlayer.playWhenReady = true
+      hasInitializedPlayback = true
     }
 
     DisposableEffect(activePlayer, playlist) {
@@ -272,9 +304,11 @@ fun PlayerScreen(
           }
 
           override fun onEvents(player: Player, events: Player.Events) {
-            val idx = player.currentMediaItemIndex
-            if (idx in playlist.indices && idx != currentIndex) {
-              currentIndex = idx
+            if (hasInitializedPlayback && player.mediaItemCount > 0) {
+              val idx = player.currentMediaItemIndex
+              if (idx in playlist.indices && idx != currentIndex) {
+                currentIndex = idx
+              }
             }
             syncPlayerState()
           }
@@ -365,6 +399,14 @@ fun PlayerScreen(
     }
   }
 
+  // Auto-hide vertical brightness bar after drag completes.
+  LaunchedEffect(brightnessHideToken, isBrightnessDragging) {
+    if (brightnessOverlayVisible && !isBrightnessDragging) {
+      delay(900L)
+      brightnessOverlayVisible = false
+    }
+  }
+
   val keepScreenAwake = !currentItem.isAudio && !hasPlaybackError && isVideoPlaybackActive
   val isVideoGestureLayerActive = !currentItem.isAudio && !hasPlaybackError && !isLocked
   val showOverlayControls = !hasPlaybackError && !isLocked && (currentItem.isAudio || controlsVisible)
@@ -433,8 +475,28 @@ fun PlayerScreen(
 
     // Gesture surface for video playback (disabled when locked or audio mode)
     if (!currentItem.isAudio) {
-      var dragVolumeRatio by remember { mutableFloatStateOf(0.5f) }
-      var isRightHalfDrag by remember { mutableStateOf(false) }
+      var dragVolumeAccumulator by remember { mutableFloatStateOf(0f) }
+      var lastAppliedStreamVolume by remember { mutableIntStateOf(-1) }
+      var dragBrightness by remember { mutableFloatStateOf(0.5f) }
+      var activeDragSide by remember { mutableStateOf<VerticalDragSide?>(null) }
+
+      fun resolveCurrentBrightness(): Float {
+        val windowBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+        if (windowBrightness >= 0f) {
+          return windowBrightness.coerceIn(
+            PlayerGestureUtils.MIN_BRIGHTNESS,
+            PlayerGestureUtils.MAX_BRIGHTNESS,
+          )
+        }
+        val sysBrightness =
+          runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+          }.getOrDefault(128)
+        return (sysBrightness / 255f).coerceIn(
+          PlayerGestureUtils.MIN_BRIGHTNESS,
+          PlayerGestureUtils.MAX_BRIGHTNESS,
+        )
+      }
 
       Box(
         modifier =
@@ -497,51 +559,113 @@ fun PlayerScreen(
                       }
                     },
                   )
-                }.pointerInput(audioManager, maxStreamVolume) {
+                }.pointerInput(audioManager, maxStreamVolume, activity) {
                   detectVerticalDragGestures(
                     onDragStart = { startOffset ->
-                      isRightHalfDrag =
-                        PlayerGestureUtils.isRightHalfGesture(
+                      val side =
+                        PlayerGestureUtils.determineVerticalDragSide(
                           startX = startOffset.x,
                           containerWidth = size.width.toFloat(),
                         )
-                      if (isRightHalfDrag && audioManager != null) {
-                        val currentVol =
-                          audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(0)
-                        dragVolumeRatio = (currentVol / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
-                        volumeRatio = dragVolumeRatio
-                        isVolumeDragging = true
-                        volumeOverlayVisible = true
+                      activeDragSide = side
+                      when (side) {
+                        VerticalDragSide.LEFT_BRIGHTNESS -> {
+                          dragBrightness = resolveCurrentBrightness()
+                          brightnessRatio = dragBrightness
+                          isBrightnessDragging = true
+                          brightnessOverlayVisible = true
+                        }
+
+                        VerticalDragSide.RIGHT_VOLUME -> {
+                          if (audioManager != null) {
+                            val currentVol =
+                              audioManager
+                                .getStreamVolume(AudioManager.STREAM_MUSIC)
+                                .coerceIn(0, maxStreamVolume)
+                            dragVolumeAccumulator = currentVol.toFloat()
+                            lastAppliedStreamVolume = currentVol
+                            volumeRatio =
+                              (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                            isVolumeDragging = true
+                            volumeOverlayVisible = true
+                          }
+                        }
+
+                        null -> Unit
                       }
                     },
                     onVerticalDrag = { change, dragAmount ->
-                      if (isRightHalfDrag && audioManager != null) {
-                        change.consume()
-                        dragVolumeRatio =
-                          PlayerGestureUtils.calculateNextVolumeRatio(
-                            currentRatio = dragVolumeRatio,
-                            dragDeltaY = dragAmount,
-                            dragAreaHeightPx = size.height.toFloat(),
-                          )
-                        volumeRatio = dragVolumeRatio
-                        val targetVol =
-                          (dragVolumeRatio * maxStreamVolume).roundToInt().coerceIn(0, maxStreamVolume)
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                      when (activeDragSide) {
+                        VerticalDragSide.LEFT_BRIGHTNESS -> {
+                          change.consume()
+                          dragBrightness =
+                            PlayerGestureUtils.calculateNextBrightness(
+                              currentBrightness = dragBrightness,
+                              dragDeltaY = dragAmount,
+                              dragAreaHeightPx = size.height.toFloat(),
+                            )
+                          brightnessRatio = dragBrightness
+                          activity?.window?.let { win ->
+                            win.attributes =
+                              win.attributes.apply { screenBrightness = dragBrightness }
+                          }
+                        }
+
+                        VerticalDragSide.RIGHT_VOLUME -> {
+                          if (audioManager != null) {
+                            change.consume()
+                            dragVolumeAccumulator =
+                              PlayerGestureUtils.calculateNextVolumeAccumulator(
+                                currentAccumulator = dragVolumeAccumulator,
+                                dragDeltaY = dragAmount,
+                                dragAreaHeightPx = size.height.toFloat(),
+                                maxVolume = maxStreamVolume,
+                              )
+                            volumeRatio =
+                              (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                            val targetVol =
+                              dragVolumeAccumulator.roundToInt().coerceIn(0, maxStreamVolume)
+                            if (targetVol != lastAppliedStreamVolume) {
+                              audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                              lastAppliedStreamVolume = targetVol
+                            }
+                          }
+                        }
+
+                        null -> Unit
                       }
                     },
                     onDragEnd = {
-                      if (isRightHalfDrag) {
-                        isVolumeDragging = false
-                        volumeHideToken++
+                      when (activeDragSide) {
+                        VerticalDragSide.LEFT_BRIGHTNESS -> {
+                          isBrightnessDragging = false
+                          brightnessHideToken++
+                        }
+
+                        VerticalDragSide.RIGHT_VOLUME -> {
+                          isVolumeDragging = false
+                          volumeHideToken++
+                        }
+
+                        null -> Unit
                       }
-                      isRightHalfDrag = false
+                      activeDragSide = null
                     },
                     onDragCancel = {
-                      if (isRightHalfDrag) {
-                        isVolumeDragging = false
-                        volumeHideToken++
+                      when (activeDragSide) {
+                        VerticalDragSide.LEFT_BRIGHTNESS -> {
+                          isBrightnessDragging = false
+                          brightnessHideToken++
+                        }
+
+                        VerticalDragSide.RIGHT_VOLUME -> {
+                          isVolumeDragging = false
+                          volumeHideToken++
+                        }
+
+                        null -> Unit
                       }
-                      isRightHalfDrag = false
+                      activeDragSide = null
                     },
                   )
                 }
@@ -577,12 +701,22 @@ fun PlayerScreen(
       )
     }
 
-    // Vertical VLC-style volume bar + percentage overlay
+    // Vertical VLC-style brightness bar + percentage overlay (left side)
     AnimatedVisibility(
-      visible = volumeOverlayVisible,
+      visible = brightnessOverlayVisible && !isLocked,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
+    ) {
+      VlcBrightnessOverlay(brightnessRatio = brightnessRatio)
+    }
+
+    // Vertical VLC-style volume bar + percentage overlay (right side)
+    AnimatedVisibility(
+      visible = volumeOverlayVisible && !isLocked,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
     ) {
       VlcVolumeOverlay(volumeRatio = volumeRatio)
     }
@@ -652,6 +786,10 @@ fun PlayerScreen(
         onLockClick = {
           isLocked = true
           controlsVisible = false
+          isBrightnessDragging = false
+          isVolumeDragging = false
+          brightnessOverlayVisible = false
+          volumeOverlayVisible = false
         },
         onPreviousClick = {
           val player = activePlayer ?: return@VlcBottomControlsBar
@@ -962,12 +1100,53 @@ private fun SeekGestureIndicator(
 }
 
 @Composable
+private fun VlcBrightnessOverlay(
+  brightnessRatio: Float,
+  modifier: Modifier = Modifier,
+) {
+  val clamped = brightnessRatio.coerceIn(0f, 1f)
+  val percent = (clamped * 100f).roundToInt().coerceIn(1, 100)
+  val icon =
+    when {
+      percent >= 66 -> Icons.Rounded.BrightnessHigh
+      percent >= 33 -> Icons.Rounded.BrightnessMedium
+      else -> Icons.Rounded.BrightnessLow
+    }
+
+  VlcVerticalMeterOverlay(
+    fillRatio = clamped,
+    percentText = stringResource(R.string.player_brightness_percent, percent),
+    icon = icon,
+    modifier = modifier,
+  )
+}
+
+@Composable
 private fun VlcVolumeOverlay(
   volumeRatio: Float,
   modifier: Modifier = Modifier,
 ) {
   val clamped = volumeRatio.coerceIn(0f, 1f)
   val percent = (clamped * 100f).roundToInt()
+
+  VlcVerticalMeterOverlay(
+    fillRatio = clamped,
+    percentText = stringResource(R.string.player_volume_percent, percent),
+    icon =
+      if (percent == 0) Icons.AutoMirrored.Rounded.VolumeOff
+      else Icons.AutoMirrored.Rounded.VolumeUp,
+    modifier = modifier,
+  )
+}
+
+@Composable
+private fun VlcVerticalMeterOverlay(
+  fillRatio: Float,
+  percentText: String,
+  icon: ImageVector,
+  modifier: Modifier = Modifier,
+) {
+  val clamped = fillRatio.coerceIn(0f, 1f)
 
   Surface(
     modifier = modifier,
@@ -981,7 +1160,7 @@ private fun VlcVolumeOverlay(
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Text(
-        text = stringResource(R.string.player_volume_percent, percent),
+        text = percentText,
         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
         color = Color.White,
       )
@@ -1004,9 +1183,7 @@ private fun VlcVolumeOverlay(
       }
 
       Icon(
-        imageVector =
-          if (percent == 0) Icons.AutoMirrored.Rounded.VolumeOff
-          else Icons.AutoMirrored.Rounded.VolumeUp,
+        imageVector = icon,
         contentDescription = null,
         tint = Color.White,
         modifier = Modifier.size(20.dp),

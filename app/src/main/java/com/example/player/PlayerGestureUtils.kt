@@ -12,6 +12,11 @@ enum class TapZone {
   RIGHT,
 }
 
+enum class VerticalDragSide {
+  LEFT_BRIGHTNESS,
+  RIGHT_VOLUME,
+}
+
 @OptIn(UnstableApi::class)
 enum class PlayerResizeMode(
   val aspectRatioResizeMode: Int,
@@ -43,6 +48,8 @@ enum class PlayerResizeMode(
 object PlayerGestureUtils {
 
   const val DOUBLE_TAP_SEEK_MS: Long = 10_000L
+  const val MIN_BRIGHTNESS: Float = 0.01f
+  const val MAX_BRIGHTNESS: Float = 1.0f
 
   fun determineTapZone(offsetX: Float, containerWidth: Float): TapZone {
     if (containerWidth <= 0f) return TapZone.MIDDLE
@@ -54,9 +61,17 @@ object PlayerGestureUtils {
     }
   }
 
+  fun determineVerticalDragSide(startX: Float, containerWidth: Float): VerticalDragSide? {
+    if (containerWidth <= 0f) return null
+    return if (startX < containerWidth * 0.5f) {
+      VerticalDragSide.LEFT_BRIGHTNESS
+    } else {
+      VerticalDragSide.RIGHT_VOLUME
+    }
+  }
+
   fun isRightHalfGesture(startX: Float, containerWidth: Float): Boolean {
-    if (containerWidth <= 0f) return false
-    return startX >= (containerWidth * 0.5f)
+    return determineVerticalDragSide(startX, containerWidth) == VerticalDragSide.RIGHT_VOLUME
   }
 
   fun calculateClampedSeekPosition(
@@ -69,6 +84,16 @@ object PlayerGestureUtils {
     return if (durationMs > 0L) target.coerceAtMost(durationMs) else target
   }
 
+  fun calculateNextBrightness(
+    currentBrightness: Float,
+    dragDeltaY: Float,
+    dragAreaHeightPx: Float,
+  ): Float {
+    val effectiveHeight = (dragAreaHeightPx * 0.65f).coerceAtLeast(120f)
+    val deltaRatio = -dragDeltaY / effectiveHeight
+    return (currentBrightness + deltaRatio).coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+  }
+
   fun calculateNextVolumeRatio(
     currentRatio: Float,
     dragDeltaY: Float,
@@ -77,5 +102,17 @@ object PlayerGestureUtils {
     val effectiveHeight = (dragAreaHeightPx * 0.65f).coerceAtLeast(120f)
     val deltaRatio = -dragDeltaY / effectiveHeight
     return (currentRatio + deltaRatio).coerceIn(0f, 1f)
+  }
+
+  fun calculateNextVolumeAccumulator(
+    currentAccumulator: Float,
+    dragDeltaY: Float,
+    dragAreaHeightPx: Float,
+    maxVolume: Int,
+  ): Float {
+    val safeMax = maxVolume.coerceAtLeast(1).toFloat()
+    val effectiveHeight = (dragAreaHeightPx * 0.65f).coerceAtLeast(120f)
+    val deltaSteps = (-dragDeltaY / effectiveHeight) * safeMax
+    return (currentAccumulator + deltaSteps).coerceIn(0f, safeMax)
   }
 }

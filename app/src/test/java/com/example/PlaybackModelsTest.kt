@@ -7,7 +7,9 @@ import com.example.player.PlayableItem
 import com.example.player.PlayerGestureUtils
 import com.example.player.PlayerResizeMode
 import com.example.player.TapZone
+import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
+import com.example.player.findPlayableStartIndex
 import com.example.player.formatToMimeType
 import com.example.player.inferFormatLabel
 import com.example.player.toPlayableItem
@@ -186,5 +188,67 @@ class PlaybackModelsTest {
     assertEquals(PlayerResizeMode.FILL, fill)
     assertEquals(PlayerResizeMode.FIXED_WIDTH, fixedWidth)
     assertEquals(PlayerResizeMode.FIT, backToFit)
+  }
+
+  @Test
+  fun `findPlayableStartIndex locates exact index by URI across large playlists`() {
+    val playlist =
+      (1..20).map { num ->
+        PlayableItem(
+          uri = Uri.parse("content://media/external/video/media/$num"),
+          displayName = "Video $num",
+        )
+      }
+
+    val index15 =
+      findPlayableStartIndex(
+        playlist = playlist,
+        targetUri = Uri.parse("content://media/external/video/media/15"),
+        fallbackIndex = 0,
+      )
+    assertEquals(14, index15)
+
+    val fallbackUsed =
+      findPlayableStartIndex(
+        playlist = playlist,
+        targetUri = Uri.EMPTY,
+        fallbackIndex = 7,
+      )
+    assertEquals(7, fallbackUsed)
+  }
+
+  @Test
+  fun `PlayerGestureUtils handles left brightness and continuous right volume accumulator`() {
+    assertEquals(
+      VerticalDragSide.LEFT_BRIGHTNESS,
+      PlayerGestureUtils.determineVerticalDragSide(startX = 240f, containerWidth = 1000f),
+    )
+    assertEquals(
+      VerticalDragSide.RIGHT_VOLUME,
+      PlayerGestureUtils.determineVerticalDragSide(startX = 760f, containerWidth = 1000f),
+    )
+    assertNull(PlayerGestureUtils.determineVerticalDragSide(startX = 100f, containerWidth = 0f))
+
+    // Brightness clamps cleanly between 0.01f and 1.0f
+    val dimmed = PlayerGestureUtils.calculateNextBrightness(0.2f, 500f, 1000f)
+    assertEquals(PlayerGestureUtils.MIN_BRIGHTNESS, dimmed, 0.001f)
+    val brightened = PlayerGestureUtils.calculateNextBrightness(0.8f, -500f, 1000f)
+    assertEquals(PlayerGestureUtils.MAX_BRIGHTNESS, brightened, 0.001f)
+
+    // Slow small upward drags accumulate smoothly on Float accumulator without rounding loss
+    var acc = 5.0f
+    repeat(10) {
+      acc =
+        PlayerGestureUtils.calculateNextVolumeAccumulator(
+          currentAccumulator = acc,
+          dragDeltaY = -10f,
+          dragAreaHeightPx = 1000f,
+          maxVolume = 15,
+        )
+    }
+    assertTrue(acc > 7.0f && acc < 8.0f)
+    val clampedMax =
+      PlayerGestureUtils.calculateNextVolumeAccumulator(14.5f, -500f, 1000f, maxVolume = 15)
+    assertEquals(15.0f, clampedMax, 0.001f)
   }
 }

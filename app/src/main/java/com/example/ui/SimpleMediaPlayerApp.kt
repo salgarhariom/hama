@@ -3,12 +3,19 @@ package com.example.ui
 import android.net.Uri
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -23,12 +30,17 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
@@ -53,9 +65,14 @@ import com.example.permissions.MediaPermissionHelper
 import com.example.permissions.MediaPermissionStatus
 import com.example.permissions.findActivity
 import com.example.player.PlayableItem
+import com.example.player.findPlayableStartIndex
 import com.example.player.toPlayableItem
+import com.example.settings.DeveloperSettingsState
+import com.example.settings.DeveloperSettingsStore
+import com.example.settings.SharedPrefsDeveloperSettingsStore
 import com.example.ui.components.PermissionRequestView
 import com.example.ui.navigation.MediaTab
+import com.example.ui.screens.DeveloperSettingsScreen
 import com.example.ui.screens.MusicListScreen
 import com.example.ui.screens.OtherTabScreen
 import com.example.ui.screens.PlayerScreen
@@ -78,6 +95,8 @@ fun SimpleMediaPlayerApp(
   otherFolderScannerOverride: OtherFolderScanner? = null,
   otherFolderPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
   playerFactoryOverride: (() -> Player)? = null,
+  developerSettingsStoreOverride: DeveloperSettingsStore? = null,
+  logoPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val isInspectionMode = LocalInspectionMode.current
@@ -85,7 +104,25 @@ fun SimpleMediaPlayerApp(
   val activity = remember(context) { context.findActivity() }
   val unknownArtistLabel = stringResource(R.string.unknown_artist)
   val unknownFolderLabel = stringResource(R.string.other_unknown_folder)
+  val defaultAppName = stringResource(R.string.app_name)
+  val logoReadErrorLabel = stringResource(R.string.dev_settings_logo_error)
   val coroutineScope = rememberCoroutineScope()
+
+  val developerSettingsStore =
+    remember(context, isInspectionMode, developerSettingsStoreOverride) {
+      developerSettingsStoreOverride
+        ?: if (!isInspectionMode) SharedPrefsDeveloperSettingsStore(context) else null
+    }
+  var developerSettingsState by
+    remember(developerSettingsStore) {
+      mutableStateOf(developerSettingsStore?.loadState() ?: DeveloperSettingsState())
+    }
+  val customLogoBitmap =
+    remember(developerSettingsStore, developerSettingsState.customLogoPath) {
+      developerSettingsStore?.loadLogoBitmap(developerSettingsState.customLogoPath)
+    }
+  var logoErrorMessage by remember { mutableStateOf<String?>(null) }
+  var showDeveloperSettings by rememberSaveable { mutableStateOf(false) }
 
   var selectedTab by rememberSaveable { mutableStateOf(MediaTab.VIDEOS) }
   var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
@@ -220,6 +257,29 @@ fun SimpleMediaPlayerApp(
       null
     }
 
+  fun handlePickedLogoUri(uri: Uri) {
+    val updated = developerSettingsStore?.saveCustomLogoFromUri(uri)
+    if (updated != null) {
+      developerSettingsState = updated
+      logoErrorMessage = null
+    } else {
+      logoErrorMessage = logoReadErrorLabel
+    }
+  }
+
+  val logoPickerLauncher =
+    if (!isInspectionMode && hasActivityResultRegistry) {
+      rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+      ) { uri ->
+        if (uri != null) {
+          handlePickedLogoUri(uri)
+        }
+      }
+    } else {
+      null
+    }
+
   if (!isInspectionMode) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
       systemPermissionStatus = MediaPermissionHelper.checkStatus(context)
@@ -250,12 +310,56 @@ fun SimpleMediaPlayerApp(
 
   val playback = activePlayback
   if (playback != null) {
-    val testPlayer = remember(playback, playerFactoryOverride) { playerFactoryOverride?.invoke() }
-    PlayerScreen(
-      playlist = playback.playlist,
-      startIndex = playback.startIndex,
-      onBack = { activePlayback = null },
-      playerOverride = testPlayer,
+    key(playback) {
+      val testPlayer = remember(playback, playerFactoryOverride) { playerFactoryOverride?.invoke() }
+      PlayerScreen(
+        playlist = playback.playlist,
+        startIndex = playback.startIndex,
+        onBack = { activePlayback = null },
+        playerOverride = testPlayer,
+        modifier = modifier,
+      )
+    }
+  } else if (showDeveloperSettings) {
+    DeveloperSettingsScreen(
+      state = developerSettingsState,
+      logoBitmap = customLogoBitmap,
+      logoErrorMessage = logoErrorMessage,
+      onBack = {
+        logoErrorMessage = null
+        showDeveloperSettings = false
+      },
+      onSaveTitle = { newTitle ->
+        developerSettingsState =
+          developerSettingsStore?.saveCustomTitle(newTitle)
+            ?: developerSettingsState.copy(customAppTitle = newTitle.trim())
+      },
+      onPickLogo = {
+        logoErrorMessage = null
+        if (logoPickerOverride != null) {
+          logoPickerOverride { uri -> handlePickedLogoUri(uri) }
+        } else {
+          logoPickerLauncher?.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+          )
+        }
+      },
+      onClearLogo = {
+        logoErrorMessage = null
+        developerSettingsState =
+          developerSettingsStore?.clearCustomLogo()
+            ?: developerSettingsState.copy(customLogoPath = null)
+      },
+      onSelectPreset = { preset ->
+        developerSettingsState =
+          developerSettingsStore?.selectLauncherPreset(preset)
+            ?: developerSettingsState.copy(launcherPreset = preset)
+      },
+      onResetDefaults = {
+        logoErrorMessage = null
+        developerSettingsState =
+          developerSettingsStore?.resetToDefaults() ?: DeveloperSettingsState()
+      },
       modifier = modifier,
     )
   } else {
@@ -273,6 +377,9 @@ fun SimpleMediaPlayerApp(
       uiState = uiState,
       otherTabState = otherTabState,
       isPermanentlyDenied = isPermanentlyDenied,
+      appTitle = developerSettingsState.resolveAppTitle(defaultAppName),
+      appLogoBitmap = customLogoBitmap,
+      onOpenDeveloperSettings = { showDeveloperSettings = true },
       onRequestPermissions = requestMediaPermissions,
       onOpenSettings = {
         if (!isInspectionMode) {
@@ -314,32 +421,47 @@ fun SimpleMediaPlayerApp(
           )
         if (playlist == null) {
           otherTabState = otherTabState.copy(formatRequiredError = true)
-        } else {
+        } else if (playlist.isNotEmpty()) {
+          val fallbackIdx = otherTabState.files.indexOfFirst { it === clickedFile }.coerceAtLeast(0)
           val startIndex =
-            otherTabState.files.indexOfFirst { it.uri == clickedFile.uri }.coerceAtLeast(0)
-          if (playlist.isNotEmpty()) {
-            activePlayback =
-              ActivePlayback(
-                playlist = playlist,
-                startIndex = startIndex,
-                fromOtherTab = true,
-              )
-          }
+            findPlayableStartIndex(
+              playlist = playlist,
+              targetUri = clickedFile.uri,
+              fallbackIndex = fallbackIdx,
+            )
+          activePlayback =
+            ActivePlayback(
+              playlist = playlist,
+              startIndex = startIndex,
+              fromOtherTab = true,
+            )
         }
       },
       onVideoClick = { video ->
         val videos = uiState.videos
         val playlist = videos.map { it.toPlayableItem() }
-        val startIndex = videos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
         if (playlist.isNotEmpty()) {
+          val fallbackIdx = videos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+          val startIndex =
+            findPlayableStartIndex(
+              playlist = playlist,
+              targetUri = video.contentUri,
+              fallbackIndex = fallbackIdx,
+            )
           activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
         }
       },
       onTrackClick = { track ->
         val music = uiState.music
         val playlist = music.map { it.toPlayableItem() }
-        val startIndex = music.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         if (playlist.isNotEmpty()) {
+          val fallbackIdx = music.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+          val startIndex =
+            findPlayableStartIndex(
+              playlist = playlist,
+              targetUri = track.contentUri,
+              fallbackIndex = fallbackIdx,
+            )
           activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
         }
       },
@@ -368,6 +490,9 @@ fun SimpleMediaPlayerContent(
   onVideoClick: (VideoItem) -> Unit,
   onTrackClick: (AudioItem) -> Unit,
   modifier: Modifier = Modifier,
+  appTitle: String? = null,
+  appLogoBitmap: ImageBitmap? = null,
+  onOpenDeveloperSettings: () -> Unit = {},
 ) {
   val canRefreshCurrentTab =
     when (selectedTab) {
@@ -375,6 +500,7 @@ fun SimpleMediaPlayerContent(
       MediaTab.MUSIC -> permissionStatus.hasAudioPermission
       MediaTab.OTHER -> otherTabState.selectedTreeUri != null
     }
+  val resolvedTitle = appTitle?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
 
   Scaffold(
     modifier = modifier.fillMaxSize(),
@@ -382,12 +508,25 @@ fun SimpleMediaPlayerContent(
     topBar = {
       CenterAlignedTopAppBar(
         title = {
-          Text(
-            text = stringResource(R.string.app_name),
-            style = MaterialTheme.typography.titleLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            if (appLogoBitmap != null) {
+              Image(
+                bitmap = appLogoBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)),
+              )
+            }
+            Text(
+              text = resolvedTitle,
+              style = MaterialTheme.typography.titleLarge,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         },
         actions = {
           if (canRefreshCurrentTab) {
@@ -405,6 +544,12 @@ fun SimpleMediaPlayerContent(
                 contentDescription = stringResource(R.string.action_refresh),
               )
             }
+          }
+          IconButton(onClick = onOpenDeveloperSettings) {
+            Icon(
+              imageVector = Icons.Rounded.Settings,
+              contentDescription = stringResource(R.string.action_developer_settings),
+            )
           }
         },
         colors =

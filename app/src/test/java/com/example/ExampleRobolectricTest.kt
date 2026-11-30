@@ -1,7 +1,10 @@
 package com.example
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -37,10 +40,16 @@ import com.example.other.OtherFolderScanResult
 import com.example.other.OtherFolderScanner
 import com.example.permissions.MediaPermissionStatus
 import com.example.player.PlayableItem
+import com.example.settings.LauncherIconPreset
+import com.example.settings.SharedPrefsDeveloperSettingsStore
 import com.example.ui.SimpleMediaPlayerApp
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.theme.SimpleMediaPlayerTheme
+import java.io.File
+import java.io.FileOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -693,6 +702,199 @@ class ExampleRobolectricTest {
     } finally {
       underlyingPlayer.release()
       activityController.pause().stop().destroy()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `scrolling to video 15 and tapping starts PlayerScreen at index 14 not first video`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var recordedStartIndex = -1
+    var recordedSeekDefaultIndex = -1
+    var preparedCount = 0
+    val trackingPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          recordedStartIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+          recordedSeekDefaultIndex = mediaItemIndex
+        }
+
+        override fun getCurrentMediaItemIndex(): Int = recordedStartIndex.coerceAtLeast(0)
+
+        override fun prepare() {
+          preparedCount++
+        }
+
+        override fun pause() = Unit
+      }
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val twentyVideos =
+      (1..20).map { num ->
+        VideoItem(
+          id = num.toLong(),
+          contentUri = Uri.parse("content://media/external/video/media/$num"),
+          title = "Clip Number $num",
+          durationMs = num * 10_000L,
+          mimeType = "video/mp4",
+        )
+      }
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> = twentyVideos
+
+        override suspend fun queryMusic(): List<AudioItem> = emptyList()
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            playerFactoryOverride = { trackingPlayer },
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Clip Number 15"))
+      composeTestRule.onNodeWithText("Clip Number 15").performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(14, recordedStartIndex)
+      assertEquals(14, recordedSeekDefaultIndex)
+      assertTrue(preparedCount >= 1)
+      composeTestRule.onNodeWithText("Clip Number 15").assertIsDisplayed()
+      composeTestRule.onNodeWithText("15 / 20").assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
+    }
+  }
+
+  @Test
+  fun `developer settings edits title picks logo switches launcher preset and resets defaults`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val store = SharedPrefsDeveloperSettingsStore(context)
+    store.resetToDefaults()
+
+    // Create a tiny real PNG file in cache to test gallery logo picking + internal copy
+    val tempImageFile = File(context.cacheDir, "test_picked_logo.png")
+    val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+    FileOutputStream(tempImageFile).use { out ->
+      bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+    }
+    bitmap.recycle()
+    val pickedImageUri = Uri.fromFile(tempImageFile)
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val emptyRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> = emptyList()
+
+        override suspend fun queryMusic(): List<AudioItem> = emptyList()
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = emptyRepository,
+            developerSettingsStoreOverride = store,
+            logoPickerOverride = { onPicked -> onPicked(pickedImageUri) },
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
+
+      // Open Developer Settings via top-bar gear icon
+      composeTestRule.onNodeWithContentDescription("Developer Settings").performClick()
+      composeTestRule.waitForIdle()
+
+      // Edit and save custom App Title
+      composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App Title"))
+      composeTestRule.onNodeWithText("App Title").performTextReplacement("Studio Deck")
+      composeTestRule.onNodeWithText("Save Title").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals("Studio Deck", store.loadState().customAppTitle)
+
+      // Pick custom In-App Logo
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Pick Image from Gallery"))
+      composeTestRule.onNodeWithText("Pick Image from Gallery").performClick()
+      composeTestRule.waitForIdle()
+      assertNotNull(store.loadState().customLogoPath)
+
+      // Switch Launcher Icon Preset via PackageManager
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Simple Gallery"))
+      composeTestRule.onNodeWithText("Simple Gallery").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(LauncherIconPreset.SIMPLE_GALLERY, store.loadState().launcherPreset)
+      val pm = context.packageManager
+      assertEquals(
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        pm.getComponentEnabledSetting(
+          ComponentName(context.packageName, LauncherIconPreset.SIMPLE_GALLERY.aliasClassName)
+        ),
+      )
+      assertEquals(
+        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+        pm.getComponentEnabledSetting(
+          ComponentName(context.packageName, LauncherIconPreset.DEFAULT.aliasClassName)
+        ),
+      )
+
+      // Return to home screen and verify custom title appears in top bar
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Studio Deck").assertIsDisplayed()
+
+      // Re-open Developer Settings and Reset to Defaults
+      composeTestRule.onNodeWithContentDescription("Developer Settings").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Reset to Defaults"))
+      composeTestRule.onNodeWithText("Reset to Defaults").performClick()
+      composeTestRule.waitForIdle()
+
+      val resetState = store.loadState()
+      assertEquals("", resetState.customAppTitle)
+      assertNull(resetState.customLogoPath)
+      assertEquals(LauncherIconPreset.DEFAULT, resetState.launcherPreset)
+
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
+    } finally {
+      tempImageFile.delete()
+      store.resetToDefaults()
     }
   }
 }

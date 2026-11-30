@@ -79,3 +79,16 @@ fun AudioItem.toPlayableItem(): PlayableItem =
     mimeTypeOverride = mimeType.takeIf { it.isNotBlank() },
     isAudio = true,
   )
+
+fun findPlayableStartIndex(
+  playlist: List<PlayableItem>,
+  targetUri: Uri,
+  fallbackIndex: Int = 0,
+): Int {
+  if (playlist.isEmpty()) return 0
+  if (targetUri != Uri.EMPTY) {
+    val uriMatchIndex = playlist.indexOfFirst { it.uri == targetUri }
+    if (uriMatchIndex >= 0) return uriMatchIndex
+  }
+  return fallbackIndex.coerceIn(0, playlist.lastIndex)
+}

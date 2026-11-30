@@ -4,6 +4,9 @@ import android.net.Uri
 import com.example.media.AudioItem
 import com.example.media.VideoItem
 import com.example.player.PlayableItem
+import com.example.player.PlayerGestureUtils
+import com.example.player.PlayerResizeMode
+import com.example.player.TapZone
 import com.example.player.buildExoMediaItem
 import com.example.player.formatToMimeType
 import com.example.player.inferFormatLabel
@@ -143,5 +146,45 @@ class PlaybackModelsTest {
         mimeTypeOverride = null,
       )
     assertNull(inferFormatLabel(withoutFormat))
+  }
+
+  @Test
+  fun `PlayerGestureUtils determines tap zones and right half correctly`() {
+    assertEquals(TapZone.LEFT, PlayerGestureUtils.determineTapZone(100f, 900f))
+    assertEquals(TapZone.MIDDLE, PlayerGestureUtils.determineTapZone(450f, 900f))
+    assertEquals(TapZone.RIGHT, PlayerGestureUtils.determineTapZone(800f, 900f))
+    assertEquals(TapZone.MIDDLE, PlayerGestureUtils.determineTapZone(100f, 0f))
+
+    assertFalse(PlayerGestureUtils.isRightHalfGesture(200f, 1000f))
+    assertTrue(PlayerGestureUtils.isRightHalfGesture(500f, 1000f))
+    assertTrue(PlayerGestureUtils.isRightHalfGesture(900f, 1000f))
+  }
+
+  @Test
+  fun `PlayerGestureUtils clamps seek positions and volume drag ratios`() {
+    assertEquals(0L, PlayerGestureUtils.calculateClampedSeekPosition(4_000L, -10_000L, 60_000L))
+    assertEquals(15_000L, PlayerGestureUtils.calculateClampedSeekPosition(25_000L, -10_000L, 60_000L))
+    assertEquals(60_000L, PlayerGestureUtils.calculateClampedSeekPosition(55_000L, 10_000L, 60_000L))
+    assertEquals(30_000L, PlayerGestureUtils.calculateClampedSeekPosition(20_000L, 10_000L, 0L))
+
+    // Dragging up (negative deltaY) increases volume; dragging down decreases it, clamped 0..1
+    val increased = PlayerGestureUtils.calculateNextVolumeRatio(0.5f, -325f, 1000f)
+    assertEquals(1.0f, increased, 0.01f)
+    val decreased = PlayerGestureUtils.calculateNextVolumeRatio(0.2f, 325f, 1000f)
+    assertEquals(0.0f, decreased, 0.01f)
+  }
+
+  @Test
+  fun `PlayerResizeMode cycles FIT to ZOOM to FILL to FIXED_WIDTH`() {
+    val fit = PlayerResizeMode.FIT
+    val zoom = fit.next()
+    val fill = zoom.next()
+    val fixedWidth = fill.next()
+    val backToFit = fixedWidth.next()
+
+    assertEquals(PlayerResizeMode.ZOOM, zoom)
+    assertEquals(PlayerResizeMode.FILL, fill)
+    assertEquals(PlayerResizeMode.FIXED_WIDTH, fixedWidth)
+    assertEquals(PlayerResizeMode.FIT, backToFit)
   }
 }

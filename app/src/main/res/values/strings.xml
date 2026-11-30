@@ -1,11 +1,11 @@
 <resources>
-    <string name="app_name">Simple Media Player</string>
+    <string name="app_name">YOUR_APP_NAME</string>
     <string name="tab_videos">Videos</string>
     <string name="tab_music">Music</string>
     <string name="tab_other">Other</string>
     <string name="permission_title">Media access needed</string>
-    <string name="permission_description_modern">Allow Simple Media Player to access your local videos and audio files so your media library can be displayed here.</string>
-    <string name="permission_description_legacy">Allow Simple Media Player to read device storage so your local videos and audio files can be displayed here.</string>
+    <string name="permission_description_modern">Allow YOUR_APP_NAME to access your local videos and audio files so your media library can be displayed here.</string>
+    <string name="permission_description_legacy">Allow YOUR_APP_NAME to read device storage so your local videos and audio files can be displayed here.</string>
     <string name="permission_permanently_denied">Media permission was denied. Open app settings to enable access to your local videos and audio.</string>
     <string name="action_grant_permission">Grant Media Permission</string>
     <string name="action_open_settings">Open App Settings</string>
@@ -47,4 +47,21 @@
     <string name="player_error_with_format">Could not play this file as .%1$s. Try another format.</string>
     <string name="player_error_generic">Could not play this file. Try another format or file.</string>
     <string name="player_action_go_back">Go Back</string>
+    <string name="player_action_previous">Previous</string>
+    <string name="player_action_next">Next</string>
+    <string name="player_action_play">Play</string>
+    <string name="player_action_pause">Pause</string>
+    <string name="player_action_lock_screen">Lock Screen</string>
+    <string name="player_action_unlock_screen">Unlock Screen</string>
+    <string name="player_action_resize_mode">Resize Mode</string>
+    <string name="player_action_rotate_screen">Rotate Screen</string>
+    <string name="player_seek_backward_10">-10s</string>
+    <string name="player_seek_forward_10">+10s</string>
+    <string name="player_resize_fit">Fit</string>
+    <string name="player_resize_zoom">Zoom</string>
+    <string name="player_resize_fill">Fill</string>
+    <string name="player_resize_fixed_width">Fixed Width</string>
+    <string name="player_orientation_landscape">Landscape</string>
+    <string name="player_orientation_portrait">Portrait</string>
+    <string name="player_volume_percent">%1$d%%</string>
 </resources>

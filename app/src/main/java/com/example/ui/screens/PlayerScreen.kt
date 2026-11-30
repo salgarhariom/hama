@@ -1,43 +1,70 @@
 package com.example.ui.screens
 
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
+import android.media.AudioManager
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,11 +73,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,9 +98,25 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.example.R
+import com.example.media.MediaFormatting
+import com.example.permissions.findActivity
 import com.example.player.PlayableItem
+import com.example.player.PlayerGestureUtils
+import com.example.player.PlayerResizeMode
+import com.example.player.TapZone
 import com.example.player.buildExoMediaItem
 import com.example.player.inferFormatLabel
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+
+private val VlcAccentOrange = Color(0xFFFF7A18)
+
+private enum class SeekFeedbackType {
+  BACKWARD_10,
+  PLAY,
+  PAUSE,
+  FORWARD_10,
+}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -79,14 +127,27 @@ fun PlayerScreen(
   modifier: Modifier = Modifier,
   playerOverride: Player? = null,
 ) {
-  BackHandler(onBack = onBack)
-
   val context = LocalContext.current
+  val activity = remember(context) { context.findActivity() }
   val lifecycleOwner = LocalLifecycleOwner.current
+  val configuration = LocalConfiguration.current
   val isInspectionMode = LocalInspectionMode.current
 
+  val handleExit: () -> Unit = {
+    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    onBack()
+  }
+
+  BackHandler(onBack = handleExit)
+
+  DisposableEffect(activity) {
+    onDispose {
+      activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+  }
+
   if (playlist.isEmpty()) {
-    EmptyPlayerView(onBack = onBack, modifier = modifier)
+    EmptyPlayerView(onBack = handleExit, modifier = modifier)
     return
   }
 
@@ -97,8 +158,55 @@ fun PlayerScreen(
     rememberSaveable(safeStartIndex, playlist.size) { mutableLongStateOf(0L) }
   var hasPlaybackError by remember(playlist, safeStartIndex) { mutableStateOf(false) }
   var isVideoPlaybackActive by remember { mutableStateOf(false) }
+  var isPlaying by remember { mutableStateOf(false) }
+  var currentPositionMs by remember { mutableLongStateOf(0L) }
+  var durationMs by remember { mutableLongStateOf(0L) }
+  var isSeeking by remember { mutableStateOf(false) }
+  var seekingPositionMs by remember { mutableLongStateOf(0L) }
 
   val currentItem = playlist[currentIndex.coerceIn(0, playlist.lastIndex)]
+
+  var controlsVisible by remember(currentItem.isAudio) { mutableStateOf(true) }
+  var interactionToken by remember { mutableIntStateOf(0) }
+  var isLocked by remember { mutableStateOf(false) }
+  var resizeMode by remember { mutableStateOf(PlayerResizeMode.FIT) }
+  var preferredOrientation by remember { mutableStateOf<Int?>(null) }
+
+  var statusPillText by remember { mutableStateOf<String?>(null) }
+  var statusPillToken by remember { mutableIntStateOf(0) }
+
+  var seekFeedback by remember { mutableStateOf<SeekFeedbackType?>(null) }
+  var seekFeedbackToken by remember { mutableIntStateOf(0) }
+
+  val audioManager =
+    remember(context) {
+      context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+  val maxStreamVolume =
+    remember(audioManager) {
+      audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+    }
+  var volumeOverlayVisible by remember { mutableStateOf(false) }
+  var isVolumeDragging by remember { mutableStateOf(false) }
+  var volumeRatio by remember { mutableFloatStateOf(0.5f) }
+  var volumeHideToken by remember { mutableIntStateOf(0) }
+
+  val bumpControlsTimer: () -> Unit = {
+    if (!isLocked) {
+      controlsVisible = true
+      interactionToken++
+    }
+  }
+
+  val showStatusPill: (String) -> Unit = { text ->
+    statusPillText = text
+    statusPillToken++
+  }
+
+  val showSeekFeedback: (SeekFeedbackType) -> Unit = { type ->
+    seekFeedback = type
+    seekFeedbackToken++
+  }
 
   val ownedExoPlayer =
     if (!isInspectionMode && playerOverride == null) {
@@ -120,13 +228,19 @@ fun PlayerScreen(
     }
 
     DisposableEffect(activePlayer, playlist) {
-      val updateActiveState: () -> Unit = {
+      val syncPlayerState: () -> Unit = {
         val state = activePlayer.playbackState
+        isPlaying = activePlayer.isPlaying
         isVideoPlaybackActive =
           activePlayer.isPlaying ||
             (activePlayer.playWhenReady &&
               state != Player.STATE_IDLE &&
               state != Player.STATE_ENDED)
+        if (!isSeeking) {
+          currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
+        }
+        val rawDuration = activePlayer.duration
+        durationMs = if (rawDuration != C.TIME_UNSET && rawDuration > 0L) rawDuration else 0L
       }
 
       val listener =
@@ -137,23 +251,24 @@ fun PlayerScreen(
               currentIndex = idx
             }
             hasPlaybackError = false
-            updateActiveState()
+            syncPlayerState()
           }
 
           override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) {
               hasPlaybackError = false
             }
-            updateActiveState()
+            syncPlayerState()
           }
 
-          override fun onIsPlayingChanged(isPlaying: Boolean) {
-            updateActiveState()
+          override fun onIsPlayingChanged(isNowPlaying: Boolean) {
+            syncPlayerState()
           }
 
           override fun onPlayerError(error: PlaybackException) {
             hasPlaybackError = true
             isVideoPlaybackActive = false
+            isPlaying = false
           }
 
           override fun onEvents(player: Player, events: Player.Events) {
@@ -161,14 +276,27 @@ fun PlayerScreen(
             if (idx in playlist.indices && idx != currentIndex) {
               currentIndex = idx
             }
-            updateActiveState()
+            syncPlayerState()
           }
         }
       activePlayer.addListener(listener)
-      updateActiveState()
+      syncPlayerState()
       onDispose {
         savedPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
         activePlayer.removeListener(listener)
+      }
+    }
+
+    LaunchedEffect(activePlayer, isPlaying, isSeeking, currentIndex) {
+      while (true) {
+        if (!isSeeking) {
+          currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
+        }
+        val rawDuration = activePlayer.duration
+        if (rawDuration != C.TIME_UNSET && rawDuration > 0L) {
+          durationMs = rawDuration
+        }
+        delay(250L)
       }
     }
 
@@ -191,7 +319,59 @@ fun PlayerScreen(
     }
   }
 
+  // Auto-hide video controls after 3 seconds of inactivity.
+  LaunchedEffect(
+    controlsVisible,
+    interactionToken,
+    isLocked,
+    isSeeking,
+    currentItem.isAudio,
+    isPlaying,
+    hasPlaybackError,
+  ) {
+    if (!currentItem.isAudio &&
+      !isLocked &&
+      controlsVisible &&
+      !isSeeking &&
+      !hasPlaybackError &&
+      isPlaying
+    ) {
+      delay(3000L)
+      controlsVisible = false
+    }
+  }
+
+  // Auto-hide resize/orientation status badge.
+  LaunchedEffect(statusPillToken) {
+    if (statusPillText != null) {
+      delay(1200L)
+      statusPillText = null
+    }
+  }
+
+  // Auto-hide double-tap seek/play-pause feedback badge.
+  LaunchedEffect(seekFeedbackToken) {
+    if (seekFeedback != null) {
+      delay(750L)
+      seekFeedback = null
+    }
+  }
+
+  // Auto-hide vertical volume bar after drag completes.
+  LaunchedEffect(volumeHideToken, isVolumeDragging) {
+    if (volumeOverlayVisible && !isVolumeDragging) {
+      delay(900L)
+      volumeOverlayVisible = false
+    }
+  }
+
   val keepScreenAwake = !currentItem.isAudio && !hasPlaybackError && isVideoPlaybackActive
+  val isVideoGestureLayerActive = !currentItem.isAudio && !hasPlaybackError && !isLocked
+  val showOverlayControls = !hasPlaybackError && !isLocked && (currentItem.isAudio || controlsVisible)
+
+  val fitLabel = stringResource(resizeMode.labelRes)
+  val landscapeLabel = stringResource(R.string.player_orientation_landscape)
+  val portraitLabel = stringResource(R.string.player_orientation_portrait)
 
   Box(
     modifier =
@@ -211,9 +391,8 @@ fun PlayerScreen(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
               )
-            useController = true
-            setShowNextButton(true)
-            setShowPreviousButton(true)
+            useController = false
+            this.resizeMode = resizeMode.aspectRatioResizeMode
             player = activePlayer
           }
         },
@@ -221,22 +400,15 @@ fun PlayerScreen(
           if (playerView.player !== activePlayer) {
             playerView.player = activePlayer
           }
+          playerView.useController = false
+          playerView.resizeMode = resizeMode.aspectRatioResizeMode
           playerView.keepScreenOn = keepScreenAwake
-          if (hasPlaybackError) {
-            playerView.hideController()
+          if (currentItem.isAudio || hasPlaybackError) {
             playerView.setShutterBackgroundColor(AndroidColor.TRANSPARENT)
             playerView.setBackgroundColor(AndroidColor.TRANSPARENT)
-          } else if (currentItem.isAudio) {
-            playerView.setShutterBackgroundColor(AndroidColor.TRANSPARENT)
-            playerView.setBackgroundColor(AndroidColor.TRANSPARENT)
-            playerView.controllerShowTimeoutMs = 0
-            playerView.controllerHideOnTouch = false
-            playerView.showController()
           } else {
             playerView.setShutterBackgroundColor(AndroidColor.BLACK)
             playerView.setBackgroundColor(AndroidColor.BLACK)
-            playerView.controllerShowTimeoutMs = 3000
-            playerView.controllerHideOnTouch = true
           }
         },
         modifier = Modifier.fillMaxSize(),
@@ -246,25 +418,600 @@ fun PlayerScreen(
     if (hasPlaybackError) {
       PlaybackErrorOverlay(
         formatLabel = inferFormatLabel(currentItem),
-        onGoBack = onBack,
+        onGoBack = handleExit,
         modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 24.dp),
       )
-    } else if (currentItem.isAudio) {
+      PlayerTopOverlay(
+        displayName = currentItem.displayName,
+        trackNumber = currentIndex + 1,
+        totalTracks = playlist.size,
+        onBack = handleExit,
+        modifier = Modifier.align(Alignment.TopCenter),
+      )
+      return@Box
+    }
+
+    // Gesture surface for video playback (disabled when locked or audio mode)
+    if (!currentItem.isAudio) {
+      var dragVolumeRatio by remember { mutableFloatStateOf(0.5f) }
+      var isRightHalfDrag by remember { mutableStateOf(false) }
+
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .then(
+              if (isVideoGestureLayerActive) {
+                Modifier.pointerInput(activePlayer, currentIndex, durationMs) {
+                  detectTapGestures(
+                    onTap = {
+                      val nextVisible = !controlsVisible
+                      controlsVisible = nextVisible
+                      if (nextVisible) {
+                        interactionToken++
+                      }
+                    },
+                    onDoubleTap = { offset ->
+                      val player = activePlayer ?: return@detectTapGestures
+                      val zone =
+                        PlayerGestureUtils.determineTapZone(
+                          offsetX = offset.x,
+                          containerWidth = size.width.toFloat(),
+                        )
+                      when (zone) {
+                        TapZone.LEFT -> {
+                          val target =
+                            PlayerGestureUtils.calculateClampedSeekPosition(
+                              currentMs = player.currentPosition,
+                              deltaMs = -PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
+                              durationMs = player.duration,
+                            )
+                          player.seekTo(target)
+                          currentPositionMs = target
+                          showSeekFeedback(SeekFeedbackType.BACKWARD_10)
+                        }
+
+                        TapZone.MIDDLE -> {
+                          if (player.isPlaying) {
+                            player.pause()
+                            showSeekFeedback(SeekFeedbackType.PAUSE)
+                          } else {
+                            player.play()
+                            showSeekFeedback(SeekFeedbackType.PLAY)
+                          }
+                        }
+
+                        TapZone.RIGHT -> {
+                          val target =
+                            PlayerGestureUtils.calculateClampedSeekPosition(
+                              currentMs = player.currentPosition,
+                              deltaMs = PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
+                              durationMs = player.duration,
+                            )
+                          player.seekTo(target)
+                          currentPositionMs = target
+                          showSeekFeedback(SeekFeedbackType.FORWARD_10)
+                        }
+                      }
+                      if (controlsVisible) {
+                        interactionToken++
+                      }
+                    },
+                  )
+                }.pointerInput(audioManager, maxStreamVolume) {
+                  detectVerticalDragGestures(
+                    onDragStart = { startOffset ->
+                      isRightHalfDrag =
+                        PlayerGestureUtils.isRightHalfGesture(
+                          startX = startOffset.x,
+                          containerWidth = size.width.toFloat(),
+                        )
+                      if (isRightHalfDrag && audioManager != null) {
+                        val currentVol =
+                          audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(0)
+                        dragVolumeRatio = (currentVol / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                        volumeRatio = dragVolumeRatio
+                        isVolumeDragging = true
+                        volumeOverlayVisible = true
+                      }
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                      if (isRightHalfDrag && audioManager != null) {
+                        change.consume()
+                        dragVolumeRatio =
+                          PlayerGestureUtils.calculateNextVolumeRatio(
+                            currentRatio = dragVolumeRatio,
+                            dragDeltaY = dragAmount,
+                            dragAreaHeightPx = size.height.toFloat(),
+                          )
+                        volumeRatio = dragVolumeRatio
+                        val targetVol =
+                          (dragVolumeRatio * maxStreamVolume).roundToInt().coerceIn(0, maxStreamVolume)
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                      }
+                    },
+                    onDragEnd = {
+                      if (isRightHalfDrag) {
+                        isVolumeDragging = false
+                        volumeHideToken++
+                      }
+                      isRightHalfDrag = false
+                    },
+                    onDragCancel = {
+                      if (isRightHalfDrag) {
+                        isVolumeDragging = false
+                        volumeHideToken++
+                      }
+                      isRightHalfDrag = false
+                    },
+                  )
+                }
+              } else {
+                Modifier
+              }
+            )
+      )
+    }
+
+    if (currentItem.isAudio) {
       AudioArtworkOverlay(
         displayName = currentItem.displayName,
         trackPosition = currentIndex + 1,
         totalTracks = playlist.size,
-        modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 128.dp),
+        modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 148.dp),
       )
     }
 
-    PlayerTopOverlay(
-      displayName = currentItem.displayName,
-      trackNumber = currentIndex + 1,
-      totalTracks = playlist.size,
-      onBack = onBack,
+    // Double-tap visual feedback badge (left / middle / right)
+    seekFeedback?.let { feedback ->
+      SeekGestureIndicator(
+        feedback = feedback,
+        modifier =
+          Modifier.align(
+            when (feedback) {
+              SeekFeedbackType.BACKWARD_10 -> Alignment.CenterStart
+              SeekFeedbackType.PLAY,
+              SeekFeedbackType.PAUSE -> Alignment.Center
+              SeekFeedbackType.FORWARD_10 -> Alignment.CenterEnd
+            }
+          ).padding(horizontal = 32.dp),
+      )
+    }
+
+    // Vertical VLC-style volume bar + percentage overlay
+    AnimatedVisibility(
+      visible = volumeOverlayVisible,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
+    ) {
+      VlcVolumeOverlay(volumeRatio = volumeRatio)
+    }
+
+    // Brief status badge for Resize Mode or Orientation toggle
+    AnimatedVisibility(
+      visible = statusPillText != null,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp),
+    ) {
+      statusPillText?.let { label ->
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = Color.Black.copy(alpha = 0.78f),
+          border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        ) {
+          Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+          )
+        }
+      }
+    }
+
+    // Top bar overlay
+    AnimatedVisibility(
+      visible = showOverlayControls,
+      enter = fadeIn(),
+      exit = fadeOut(),
       modifier = Modifier.align(Alignment.TopCenter),
-    )
+    ) {
+      PlayerTopOverlay(
+        displayName = currentItem.displayName,
+        trackNumber = currentIndex + 1,
+        totalTracks = playlist.size,
+        onBack = handleExit,
+      )
+    }
+
+    // Bottom VLC controls bar
+    AnimatedVisibility(
+      visible = showOverlayControls,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.BottomCenter),
+    ) {
+      VlcBottomControlsBar(
+        positionMs = if (isSeeking) seekingPositionMs else currentPositionMs,
+        durationMs = durationMs,
+        isPlaying = isPlaying,
+        isAudio = currentItem.isAudio,
+        canSkip = playlist.size > 1,
+        onSeekChanged = { newPosMs ->
+          isSeeking = true
+          seekingPositionMs = newPosMs
+          bumpControlsTimer()
+        },
+        onSeekFinished = {
+          activePlayer?.seekTo(seekingPositionMs)
+          currentPositionMs = seekingPositionMs
+          isSeeking = false
+          bumpControlsTimer()
+        },
+        onLockClick = {
+          isLocked = true
+          controlsVisible = false
+        },
+        onPreviousClick = {
+          val player = activePlayer ?: return@VlcBottomControlsBar
+          if (player.hasPreviousMediaItem()) {
+            player.seekToPreviousMediaItem()
+          } else if (currentIndex > 0) {
+            player.seekTo(currentIndex - 1, 0L)
+          }
+          bumpControlsTimer()
+        },
+        onPlayPauseClick = {
+          val player = activePlayer ?: return@VlcBottomControlsBar
+          if (player.isPlaying) {
+            player.pause()
+          } else {
+            player.play()
+          }
+          bumpControlsTimer()
+        },
+        onNextClick = {
+          val player = activePlayer ?: return@VlcBottomControlsBar
+          if (player.hasNextMediaItem()) {
+            player.seekToNextMediaItem()
+          } else if (currentIndex < playlist.lastIndex) {
+            player.seekTo(currentIndex + 1, 0L)
+          }
+          bumpControlsTimer()
+        },
+        onResizeModeClick = {
+          val nextMode = resizeMode.next()
+          resizeMode = nextMode
+          bumpControlsTimer()
+        },
+        onRotateClick = {
+          val currentlyLandscape =
+            preferredOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
+              (preferredOrientation == null &&
+                configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+          val nextOrientation =
+            if (currentlyLandscape) {
+              ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+              ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+          preferredOrientation = nextOrientation
+          activity?.requestedOrientation = nextOrientation
+          showStatusPill(
+            if (nextOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+              landscapeLabel
+            } else {
+              portraitLabel
+            }
+          )
+          bumpControlsTimer()
+        },
+      )
+    }
+
+    // Show active resize mode pill cleanly whenever resizeMode changes after first composition
+    var hasInitializedResizeMode by remember { mutableStateOf(false) }
+    LaunchedEffect(resizeMode) {
+      if (hasInitializedResizeMode) {
+        showStatusPill(fitLabel)
+      } else {
+        hasInitializedResizeMode = true
+      }
+    }
+
+    // Locked-screen corner unlock padlock button
+    if (isLocked && !currentItem.isAudio) {
+      Surface(
+        shape = CircleShape,
+        color = Color.Black.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+        modifier =
+          Modifier.align(Alignment.TopStart)
+            .statusBarsPadding()
+            .padding(start = 16.dp, top = 14.dp),
+      ) {
+        IconButton(
+          onClick = {
+            isLocked = false
+            controlsVisible = true
+            interactionToken++
+          }
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.LockOpen,
+            contentDescription = stringResource(R.string.player_action_unlock_screen),
+            tint = VlcAccentOrange,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun VlcBottomControlsBar(
+  positionMs: Long,
+  durationMs: Long,
+  isPlaying: Boolean,
+  isAudio: Boolean,
+  canSkip: Boolean,
+  onSeekChanged: (Long) -> Unit,
+  onSeekFinished: () -> Unit,
+  onLockClick: () -> Unit,
+  onPreviousClick: () -> Unit,
+  onPlayPauseClick: () -> Unit,
+  onNextClick: () -> Unit,
+  onResizeModeClick: () -> Unit,
+  onRotateClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val safeDurationMs = durationMs.coerceAtLeast(0L)
+  val clampedPosMs =
+    if (safeDurationMs > 0L) positionMs.coerceIn(0L, safeDurationMs) else positionMs.coerceAtLeast(0L)
+
+  Column(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
+          )
+        )
+        .navigationBarsPadding()
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = MediaFormatting.formatDuration(clampedPosMs),
+        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        color = Color.White,
+        modifier = Modifier.widthIn(min = 44.dp),
+      )
+
+      Slider(
+        value = if (safeDurationMs > 0L) clampedPosMs.toFloat() else 0f,
+        onValueChange = { value -> onSeekChanged(value.roundToLong()) },
+        onValueChangeFinished = onSeekFinished,
+        valueRange = 0f..(if (safeDurationMs > 0L) safeDurationMs.toFloat() else 1f),
+        enabled = safeDurationMs > 0L,
+        colors =
+          SliderDefaults.colors(
+            thumbColor = VlcAccentOrange,
+            activeTrackColor = VlcAccentOrange,
+            inactiveTrackColor = Color.White.copy(alpha = 0.30f),
+            disabledThumbColor = Color.White.copy(alpha = 0.50f),
+            disabledActiveTrackColor = Color.White.copy(alpha = 0.24f),
+            disabledInactiveTrackColor = Color.White.copy(alpha = 0.16f),
+          ),
+        modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+      )
+
+      Text(
+        text = MediaFormatting.formatDuration(safeDurationMs),
+        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        color = Color.White.copy(alpha = 0.85f),
+        textAlign = TextAlign.End,
+        modifier = Modifier.widthIn(min = 44.dp),
+      )
+    }
+
+    Spacer(modifier = Modifier.height(4.dp))
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (!isAudio) {
+        IconButton(onClick = onLockClick) {
+          Icon(
+            imageVector = Icons.Rounded.Lock,
+            contentDescription = stringResource(R.string.player_action_lock_screen),
+            tint = Color.White,
+          )
+        }
+      } else {
+        Spacer(modifier = Modifier.size(48.dp))
+      }
+
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        IconButton(onClick = onPreviousClick, enabled = canSkip) {
+          Icon(
+            imageVector = Icons.Rounded.SkipPrevious,
+            contentDescription = stringResource(R.string.player_action_previous),
+            tint = if (canSkip) Color.White else Color.White.copy(alpha = 0.38f),
+            modifier = Modifier.size(30.dp),
+          )
+        }
+
+        Surface(
+          shape = CircleShape,
+          color = VlcAccentOrange,
+          modifier = Modifier.size(48.dp),
+        ) {
+          IconButton(onClick = onPlayPauseClick) {
+            Icon(
+              imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+              contentDescription =
+                stringResource(
+                  if (isPlaying) R.string.player_action_pause else R.string.player_action_play
+                ),
+              tint = Color.White,
+              modifier = Modifier.size(28.dp),
+            )
+          }
+        }
+
+        IconButton(onClick = onNextClick, enabled = canSkip) {
+          Icon(
+            imageVector = Icons.Rounded.SkipNext,
+            contentDescription = stringResource(R.string.player_action_next),
+            tint = if (canSkip) Color.White else Color.White.copy(alpha = 0.38f),
+            modifier = Modifier.size(30.dp),
+          )
+        }
+      }
+
+      if (!isAudio) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconButton(onClick = onResizeModeClick) {
+            Icon(
+              imageVector = Icons.Rounded.AspectRatio,
+              contentDescription = stringResource(R.string.player_action_resize_mode),
+              tint = Color.White,
+            )
+          }
+          IconButton(onClick = onRotateClick) {
+            Icon(
+              imageVector = Icons.Rounded.ScreenRotation,
+              contentDescription = stringResource(R.string.player_action_rotate_screen),
+              tint = Color.White,
+            )
+          }
+        }
+      } else {
+        Spacer(modifier = Modifier.size(48.dp))
+      }
+    }
+  }
+}
+
+private fun Float.roundToLong(): Long = kotlin.math.round(this.toDouble()).toLong()
+
+@Composable
+private fun SeekGestureIndicator(
+  feedback: SeekFeedbackType,
+  modifier: Modifier = Modifier,
+) {
+  val icon: ImageVector
+  val label: String
+  when (feedback) {
+    SeekFeedbackType.BACKWARD_10 -> {
+      icon = Icons.Rounded.FastRewind
+      label = stringResource(R.string.player_seek_backward_10)
+    }
+
+    SeekFeedbackType.PLAY -> {
+      icon = Icons.Rounded.PlayArrow
+      label = stringResource(R.string.player_action_play)
+    }
+
+    SeekFeedbackType.PAUSE -> {
+      icon = Icons.Rounded.Pause
+      label = stringResource(R.string.player_action_pause)
+    }
+
+    SeekFeedbackType.FORWARD_10 -> {
+      icon = Icons.Rounded.FastForward
+      label = stringResource(R.string.player_seek_forward_10)
+    }
+  }
+
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(20.dp),
+    color = Color.Black.copy(alpha = 0.72f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = VlcAccentOrange,
+        modifier = Modifier.size(30.dp),
+      )
+      Spacer(modifier = Modifier.height(4.dp))
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+        color = Color.White,
+      )
+    }
+  }
+}
+
+@Composable
+private fun VlcVolumeOverlay(
+  volumeRatio: Float,
+  modifier: Modifier = Modifier,
+) {
+  val clamped = volumeRatio.coerceIn(0f, 1f)
+  val percent = (clamped * 100f).roundToInt()
+
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(20.dp),
+    color = Color.Black.copy(alpha = 0.76f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Text(
+        text = stringResource(R.string.player_volume_percent, percent),
+        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        color = Color.White,
+      )
+
+      Box(
+        modifier =
+          Modifier.width(8.dp)
+            .height(120.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.White.copy(alpha = 0.22f)),
+        contentAlignment = Alignment.BottomCenter,
+      ) {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .fillMaxHeight(clamped)
+              .clip(RoundedCornerShape(4.dp))
+              .background(VlcAccentOrange)
+        )
+      }
+
+      Icon(
+        imageVector =
+          if (percent == 0) Icons.AutoMirrored.Rounded.VolumeOff
+          else Icons.AutoMirrored.Rounded.VolumeUp,
+        contentDescription = null,
+        tint = Color.White,
+        modifier = Modifier.size(20.dp),
+      )
+    }
   }
 }
 

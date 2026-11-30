@@ -1,8 +1,12 @@
 package com.example
 
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
@@ -41,6 +45,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -51,17 +56,17 @@ class ExampleRobolectricTest {
   @get:Rule val composeTestRule = createComposeRule()
 
   @Test
-  fun `app name string is Simple Media Player`() {
+  fun `app name string is YOUR_APP_NAME`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("Simple Media Player", appName)
+    assertEquals("YOUR_APP_NAME", appName)
   }
 
   @Test
   fun `main activity launches without crashing`() {
     ActivityScenario.launch(MainActivity::class.java).use { scenario ->
       scenario.onActivity { activity ->
-        assertEquals("Simple Media Player", activity.title.toString())
+        assertEquals("YOUR_APP_NAME", activity.title.toString())
       }
     }
   }
@@ -82,7 +87,7 @@ class ExampleRobolectricTest {
       }
     }
 
-    composeTestRule.onNodeWithText("Simple Media Player").assertIsDisplayed()
+    composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
     composeTestRule.onNodeWithText("Media access needed").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("Grant Media Permission").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("Music").assertIsDisplayed()
@@ -587,5 +592,107 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
 
     composeTestRule.onNodeWithText("Select Folder").performScrollTo().assertIsDisplayed()
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `vlc controls support lock unlock resize cycling and orientation toggle`() {
+    val activityController = Robolectric.buildActivity(MainActivity::class.java).setup()
+    val hostActivity = activityController.get()
+    val underlyingPlayer = ExoPlayer.Builder(hostActivity).build()
+    val testPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+
+        override fun getDuration(): Long = 120_000L
+
+        override fun getCurrentPosition(): Long = 30_000L
+      }
+    var showPlayer by mutableStateOf(true)
+
+    try {
+      composeTestRule.setContent {
+        CompositionLocalProvider(
+          androidx.compose.ui.platform.LocalContext provides hostActivity
+        ) {
+          SimpleMediaPlayerTheme(darkTheme = true) {
+            if (showPlayer) {
+              PlayerScreen(
+                playlist =
+                  listOf(
+                    PlayableItem(
+                      uri = Uri.parse("content://media/external/video/media/1"),
+                      displayName = "VLC Demo Clip.mkv",
+                      mimeTypeOverride = "video/x-matroska",
+                      isAudio = false,
+                    ),
+                    PlayableItem(
+                      uri = Uri.parse("content://media/external/video/media/2"),
+                      displayName = "Second Clip.mkv",
+                      mimeTypeOverride = "video/x-matroska",
+                      isAudio = false,
+                    ),
+                  ),
+                startIndex = 0,
+                onBack = { showPlayer = false },
+                playerOverride = testPlayer,
+              )
+            }
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("VLC Demo Clip.mkv").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Lock Screen").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Previous").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Next").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Resize Mode").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Rotate Screen").assertIsDisplayed()
+
+      // Cycle resize mode FIT -> ZOOM -> FILL -> FIXED_WIDTH -> FIT
+      composeTestRule.onNodeWithContentDescription("Resize Mode").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Zoom").assertIsDisplayed()
+
+      composeTestRule.onNodeWithContentDescription("Resize Mode").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Fill").assertIsDisplayed()
+
+      // Lock screen hides controls and leaves Unlock button
+      composeTestRule.onNodeWithContentDescription("Lock Screen").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithContentDescription("Unlock Screen").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Resize Mode").assertDoesNotExist()
+
+      // Unlock restores controls
+      composeTestRule.onNodeWithContentDescription("Unlock Screen").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithContentDescription("Lock Screen").assertIsDisplayed()
+
+      // Rotate toggles landscape then portrait, and exiting restores unspecified
+      composeTestRule.onNodeWithContentDescription("Rotate Screen").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, hostActivity.requestedOrientation)
+
+      composeTestRule.onNodeWithContentDescription("Rotate Screen").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, hostActivity.requestedOrientation)
+
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, hostActivity.requestedOrientation)
+    } finally {
+      underlyingPlayer.release()
+      activityController.pause().stop().destroy()
+    }
   }
 }

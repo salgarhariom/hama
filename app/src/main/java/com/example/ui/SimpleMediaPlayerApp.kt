@@ -1,0 +1,503 @@
+package com.example.ui
+
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.Player
+import com.example.R
+import com.example.media.AndroidMediaStoreRepository
+import com.example.media.AudioItem
+import com.example.media.MediaRepository
+import com.example.media.VideoItem
+import com.example.other.DocumentFileFolderScanner
+import com.example.other.ExtensionlessFileItem
+import com.example.other.OtherFolderScanner
+import com.example.other.OtherFolderUtils
+import com.example.other.OtherTabSessionState
+import com.example.permissions.MediaPermissionHelper
+import com.example.permissions.MediaPermissionStatus
+import com.example.permissions.findActivity
+import com.example.player.PlayableItem
+import com.example.player.toPlayableItem
+import com.example.ui.components.PermissionRequestView
+import com.example.ui.navigation.MediaTab
+import com.example.ui.screens.MusicListScreen
+import com.example.ui.screens.OtherTabScreen
+import com.example.ui.screens.PlayerScreen
+import com.example.ui.screens.VideosGalleryScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+private data class ActivePlayback(
+  val playlist: List<PlayableItem>,
+  val startIndex: Int,
+  val fromOtherTab: Boolean = false,
+)
+
+@Composable
+fun SimpleMediaPlayerApp(
+  modifier: Modifier = Modifier,
+  permissionStatusOverride: MediaPermissionStatus? = null,
+  repositoryOverride: MediaRepository? = null,
+  otherFolderScannerOverride: OtherFolderScanner? = null,
+  otherFolderPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
+  playerFactoryOverride: (() -> Player)? = null,
+) {
+  val context = LocalContext.current
+  val isInspectionMode = LocalInspectionMode.current
+  val hasActivityResultRegistry = LocalActivityResultRegistryOwner.current != null
+  val activity = remember(context) { context.findActivity() }
+  val unknownArtistLabel = stringResource(R.string.unknown_artist)
+  val unknownFolderLabel = stringResource(R.string.other_unknown_folder)
+  val coroutineScope = rememberCoroutineScope()
+
+  var selectedTab by rememberSaveable { mutableStateOf(MediaTab.VIDEOS) }
+  var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
+  var activePlayback by remember { mutableStateOf<ActivePlayback?>(null) }
+
+  // Strictly temporary in-memory session state for Other tab (never persisted).
+  var otherTabState by remember { mutableStateOf(OtherTabSessionState()) }
+  var otherScanJob by remember { mutableStateOf<Job?>(null) }
+  var isAwaitingFolderPicker by remember { mutableStateOf(false) }
+
+  var systemPermissionStatus by remember {
+    mutableStateOf(
+      if (isInspectionMode) {
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = false,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      } else {
+        MediaPermissionHelper.checkStatus(context)
+      }
+    )
+  }
+
+  val permissionStatus = permissionStatusOverride ?: systemPermissionStatus
+
+  val repository =
+    remember(context, repositoryOverride, unknownArtistLabel) {
+      repositoryOverride
+        ?: AndroidMediaStoreRepository(
+          contentResolver = context.applicationContext.contentResolver,
+          unknownArtistLabel = unknownArtistLabel,
+        )
+    }
+
+  val otherScanner =
+    remember(context, otherFolderScannerOverride, unknownFolderLabel) {
+      otherFolderScannerOverride
+        ?: DocumentFileFolderScanner(
+          context = context.applicationContext,
+          fallbackFolderName = unknownFolderLabel,
+        )
+    }
+
+  val libraryViewModel: MediaLibraryViewModel =
+    viewModel(factory = MediaLibraryViewModel.Factory(repository))
+  val uiState by libraryViewModel.uiState.collectAsStateWithLifecycle()
+
+  fun scanOtherFolder(treeUri: Uri) {
+    otherScanJob?.cancel()
+    otherTabState =
+      otherTabState.copy(
+        selectedTreeUri = treeUri,
+        folderName = unknownFolderLabel,
+        files = emptyList(),
+        isScanning = true,
+        scanError = null,
+        formatRequiredError = false,
+      )
+    otherScanJob =
+      coroutineScope.launch {
+        try {
+          val result = otherScanner.scan(treeUri)
+          if (selectedTab == MediaTab.OTHER) {
+            otherTabState =
+              otherTabState.copy(
+                selectedTreeUri = treeUri,
+                folderName = result.folderName,
+                files = result.files,
+                isScanning = false,
+                scanError = null,
+              )
+          }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          if (selectedTab == MediaTab.OTHER) {
+            otherTabState =
+              otherTabState.copy(
+                selectedTreeUri = treeUri,
+                isScanning = false,
+                scanError = e.message ?: "Unable to read selected folder",
+              )
+          }
+        }
+      }
+  }
+
+  LaunchedEffect(permissionStatus) {
+    if (!isInspectionMode) {
+      libraryViewModel.syncPermissionsAndPrefetch(permissionStatus)
+    }
+  }
+
+  LaunchedEffect(selectedTab) {
+    if (selectedTab != MediaTab.OTHER &&
+      (otherTabState.selectedTreeUri != null ||
+        otherTabState.enteredFormat.isNotEmpty() ||
+        otherTabState.files.isNotEmpty())
+    ) {
+      otherScanJob?.cancel()
+      otherScanJob = null
+      otherTabState = OtherTabSessionState()
+    }
+  }
+
+  val permissionLauncher =
+    if (!isInspectionMode && hasActivityResultRegistry) {
+      rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+      ) { _ ->
+        hasRequestedOnce = true
+        systemPermissionStatus = MediaPermissionHelper.checkStatus(context)
+      }
+    } else {
+      null
+    }
+
+  val folderPickerLauncher =
+    if (!isInspectionMode && hasActivityResultRegistry) {
+      rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+      ) { treeUri ->
+        isAwaitingFolderPicker = false
+        // Privacy guarantee: do NOT call takePersistableUriPermission or save URI.
+        if (treeUri != null && selectedTab == MediaTab.OTHER) {
+          scanOtherFolder(treeUri)
+        }
+      }
+    } else {
+      null
+    }
+
+  if (!isInspectionMode) {
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+      systemPermissionStatus = MediaPermissionHelper.checkStatus(context)
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+      if (!isAwaitingFolderPicker) {
+        otherScanJob?.cancel()
+        otherScanJob = null
+        otherTabState = OtherTabSessionState()
+        if (activePlayback?.fromOtherTab == true) {
+          activePlayback = null
+        }
+      }
+    }
+  }
+
+  val requestMediaPermissions: () -> Unit = {
+    permissionLauncher?.launch(MediaPermissionHelper.requiredPermissions())
+  }
+
+  val isPermanentlyDenied =
+    MediaPermissionHelper.isPermanentlyDenied(
+      activity = activity,
+      hasRequestedOnce = hasRequestedOnce,
+      status = permissionStatus,
+    )
+
+  val playback = activePlayback
+  if (playback != null) {
+    val testPlayer = remember(playback, playerFactoryOverride) { playerFactoryOverride?.invoke() }
+    PlayerScreen(
+      playlist = playback.playlist,
+      startIndex = playback.startIndex,
+      onBack = { activePlayback = null },
+      playerOverride = testPlayer,
+      modifier = modifier,
+    )
+  } else {
+    SimpleMediaPlayerContent(
+      selectedTab = selectedTab,
+      onSelectTab = { newTab ->
+        if (selectedTab == MediaTab.OTHER && newTab != MediaTab.OTHER) {
+          otherScanJob?.cancel()
+          otherScanJob = null
+          otherTabState = OtherTabSessionState()
+        }
+        selectedTab = newTab
+      },
+      permissionStatus = permissionStatus,
+      uiState = uiState,
+      otherTabState = otherTabState,
+      isPermanentlyDenied = isPermanentlyDenied,
+      onRequestPermissions = requestMediaPermissions,
+      onOpenSettings = {
+        if (!isInspectionMode) {
+          MediaPermissionHelper.openAppSettings(context)
+        }
+      },
+      onRefreshVideos = { libraryViewModel.refreshVideos() },
+      onRefreshMusic = { libraryViewModel.refreshMusic() },
+      onRefreshOther = {
+        val currentTreeUri = otherTabState.selectedTreeUri
+        if (currentTreeUri != null) {
+          scanOtherFolder(currentTreeUri)
+        }
+      },
+      onSelectOtherFolder = {
+        if (otherFolderPickerOverride != null) {
+          otherFolderPickerOverride { treeUri ->
+            if (selectedTab == MediaTab.OTHER) {
+              scanOtherFolder(treeUri)
+            }
+          }
+        } else {
+          isAwaitingFolderPicker = true
+          folderPickerLauncher?.launch(null)
+        }
+      },
+      onOtherFormatChange = { newFormat ->
+        otherTabState =
+          otherTabState.copy(
+            enteredFormat = newFormat,
+            formatRequiredError = false,
+          )
+      },
+      onOtherFileClick = { clickedFile ->
+        val playlist =
+          OtherFolderUtils.buildVirtualPlaylist(
+            files = otherTabState.files,
+            format = otherTabState.enteredFormat,
+          )
+        if (playlist == null) {
+          otherTabState = otherTabState.copy(formatRequiredError = true)
+        } else {
+          val startIndex =
+            otherTabState.files.indexOfFirst { it.uri == clickedFile.uri }.coerceAtLeast(0)
+          if (playlist.isNotEmpty()) {
+            activePlayback =
+              ActivePlayback(
+                playlist = playlist,
+                startIndex = startIndex,
+                fromOtherTab = true,
+              )
+          }
+        }
+      },
+      onVideoClick = { video ->
+        val videos = uiState.videos
+        val playlist = videos.map { it.toPlayableItem() }
+        val startIndex = videos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+        if (playlist.isNotEmpty()) {
+          activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
+        }
+      },
+      onTrackClick = { track ->
+        val music = uiState.music
+        val playlist = music.map { it.toPlayableItem() }
+        val startIndex = music.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        if (playlist.isNotEmpty()) {
+          activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
+        }
+      },
+      modifier = modifier,
+    )
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SimpleMediaPlayerContent(
+  selectedTab: MediaTab,
+  onSelectTab: (MediaTab) -> Unit,
+  permissionStatus: MediaPermissionStatus,
+  uiState: MediaLibraryUiState,
+  otherTabState: OtherTabSessionState,
+  isPermanentlyDenied: Boolean,
+  onRequestPermissions: () -> Unit,
+  onOpenSettings: () -> Unit,
+  onRefreshVideos: () -> Unit,
+  onRefreshMusic: () -> Unit,
+  onRefreshOther: () -> Unit,
+  onSelectOtherFolder: () -> Unit,
+  onOtherFormatChange: (String) -> Unit,
+  onOtherFileClick: (ExtensionlessFileItem) -> Unit,
+  onVideoClick: (VideoItem) -> Unit,
+  onTrackClick: (AudioItem) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val canRefreshCurrentTab =
+    when (selectedTab) {
+      MediaTab.VIDEOS -> permissionStatus.hasVideoPermission
+      MediaTab.MUSIC -> permissionStatus.hasAudioPermission
+      MediaTab.OTHER -> otherTabState.selectedTreeUri != null
+    }
+
+  Scaffold(
+    modifier = modifier.fillMaxSize(),
+    containerColor = MaterialTheme.colorScheme.background,
+    topBar = {
+      CenterAlignedTopAppBar(
+        title = {
+          Text(
+            text = stringResource(R.string.app_name),
+            style = MaterialTheme.typography.titleLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        },
+        actions = {
+          if (canRefreshCurrentTab) {
+            IconButton(
+              onClick = {
+                when (selectedTab) {
+                  MediaTab.VIDEOS -> onRefreshVideos()
+                  MediaTab.MUSIC -> onRefreshMusic()
+                  MediaTab.OTHER -> onRefreshOther()
+                }
+              }
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = stringResource(R.string.action_refresh),
+              )
+            }
+          }
+        },
+        colors =
+          TopAppBarDefaults.centerAlignedTopAppBarColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+          ),
+      )
+    },
+    bottomBar = {
+      NavigationBar(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+      ) {
+        MediaTab.entries.forEach { tab ->
+          val isSelected = selectedTab == tab
+          val label = stringResource(tab.labelRes)
+          NavigationBarItem(
+            selected = isSelected,
+            onClick = { onSelectTab(tab) },
+            icon = {
+              Icon(
+                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                contentDescription = null,
+              )
+            },
+            label = {
+              Text(
+                text = label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            },
+            colors =
+              NavigationBarItemDefaults.colors(
+                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+              ),
+          )
+        }
+      }
+    },
+  ) { innerPadding ->
+    Crossfade(
+      targetState = selectedTab,
+      modifier = Modifier.fillMaxSize().padding(innerPadding),
+      label = "MediaTabCrossfade",
+    ) { tab ->
+      if (tab != MediaTab.OTHER && !permissionStatus.isGrantedFor(tab)) {
+        PermissionRequestView(
+          currentTab = tab,
+          permissionStatus = permissionStatus,
+          isPermanentlyDenied = isPermanentlyDenied,
+          onRequestPermissions = onRequestPermissions,
+          onOpenSettings = onOpenSettings,
+        )
+      } else {
+        when (tab) {
+          MediaTab.VIDEOS ->
+            VideosGalleryScreen(
+              videos = uiState.videos,
+              isLoading = uiState.isLoadingVideos,
+              isRefreshing = uiState.isRefreshingVideos,
+              errorMessage = uiState.videosError,
+              isPartialVideoAccess = permissionStatus.isPartialVideoOnly,
+              onRefresh = onRefreshVideos,
+              onManageSelectedMedia = onRequestPermissions,
+              onVideoClick = onVideoClick,
+            )
+
+          MediaTab.MUSIC ->
+            MusicListScreen(
+              tracks = uiState.music,
+              isLoading = uiState.isLoadingMusic,
+              isRefreshing = uiState.isRefreshingMusic,
+              errorMessage = uiState.musicError,
+              onRefresh = onRefreshMusic,
+              onTrackClick = onTrackClick,
+            )
+
+          MediaTab.OTHER ->
+            OtherTabScreen(
+              state = otherTabState,
+              onSelectFolder = onSelectOtherFolder,
+              onRescanFolder = onRefreshOther,
+              onFormatChange = onOtherFormatChange,
+              onFileClick = onOtherFileClick,
+            )
+        }
+      }
+    }
+  }
+}

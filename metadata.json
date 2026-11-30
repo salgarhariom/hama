@@ -1,0 +1,6 @@
+{
+  "name": "Simple Media Player",
+  "description": "A clean, dark-mode-friendly native Android media player shell with runtime media permissions and bottom navigation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

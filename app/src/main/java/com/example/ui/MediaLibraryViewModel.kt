@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.media.AudioItem
 import com.example.media.MediaRepository
+import com.example.media.MusicFolderPrefsStore
+import com.example.media.MusicFolderSummary
+import com.example.media.MusicFolderUtils
 import com.example.media.VideoItem
 import com.example.permissions.MediaPermissionStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,18 +22,30 @@ data class MediaLibraryUiState(
   val isRefreshingVideos: Boolean = false,
   val hasLoadedVideos: Boolean = false,
   val videosError: String? = null,
+  val allMusic: List<AudioItem> = emptyList(),
   val music: List<AudioItem> = emptyList(),
   val isLoadingMusic: Boolean = false,
   val isRefreshingMusic: Boolean = false,
   val hasLoadedMusic: Boolean = false,
   val musicError: String? = null,
+  val selectedMusicFolders: Set<String> = emptySet(),
+  val showRecordingFolders: Boolean = false,
+  val musicFolders: List<MusicFolderSummary> = emptyList(),
 )
 
 class MediaLibraryViewModel(
   private val repository: MediaRepository,
+  private val folderPrefsStore: MusicFolderPrefsStore? = null,
+  private val rootFolderLabel: String = "Device Storage",
 ) : ViewModel() {
 
-  private val _uiState = MutableStateFlow(MediaLibraryUiState())
+  private val _uiState =
+    MutableStateFlow(
+      MediaLibraryUiState(
+        selectedMusicFolders = folderPrefsStore?.loadSelectedFolders().orEmpty(),
+        showRecordingFolders = folderPrefsStore?.loadShowRecordingFolders() ?: false,
+      )
+    )
   val uiState: StateFlow<MediaLibraryUiState> = _uiState.asStateFlow()
 
   fun syncPermissionsAndPrefetch(status: MediaPermissionStatus) {
@@ -56,10 +71,15 @@ class MediaLibraryViewModel(
       if (!state.hasLoadedMusic && !state.isLoadingMusic) {
         loadMusic(isRefresh = false)
       }
-    } else if (_uiState.value.hasLoadedMusic || _uiState.value.music.isNotEmpty()) {
+    } else if (_uiState.value.hasLoadedMusic ||
+      _uiState.value.music.isNotEmpty() ||
+      _uiState.value.allMusic.isNotEmpty()
+    ) {
       _uiState.update {
         it.copy(
+          allMusic = emptyList(),
           music = emptyList(),
+          musicFolders = emptyList(),
           hasLoadedMusic = false,
           isLoadingMusic = false,
           isRefreshingMusic = false,
@@ -77,6 +97,82 @@ class MediaLibraryViewModel(
   fun refreshMusic() {
     if (_uiState.value.isLoadingMusic || _uiState.value.isRefreshingMusic) return
     loadMusic(isRefresh = true)
+  }
+
+  fun toggleMusicFolder(folderPath: String) {
+    val normalized = MusicFolderUtils.normalizeFolderPath(folderPath)
+    _uiState.update { state ->
+      val updatedSelected =
+        if (normalized in state.selectedMusicFolders) {
+          state.selectedMusicFolders - normalized
+        } else {
+          state.selectedMusicFolders + normalized
+        }
+      folderPrefsStore?.saveSelectedFolders(updatedSelected)
+      recomputeMusicViews(
+        state = state,
+        selectedFolders = updatedSelected,
+      )
+    }
+  }
+
+  fun selectAllVisibleMusicFolders() {
+    _uiState.update { state ->
+      val visiblePaths = state.musicFolders.map { it.folderPath }.toSet()
+      val updatedSelected = visiblePaths
+      folderPrefsStore?.saveSelectedFolders(updatedSelected)
+      recomputeMusicViews(
+        state = state,
+        selectedFolders = updatedSelected,
+      )
+    }
+  }
+
+  fun clearMusicFolderSelection() {
+    _uiState.update { state ->
+      val updatedSelected = emptySet<String>()
+      folderPrefsStore?.saveSelectedFolders(updatedSelected)
+      recomputeMusicViews(
+        state = state,
+        selectedFolders = updatedSelected,
+      )
+    }
+  }
+
+  fun setShowRecordingFolders(show: Boolean) {
+    folderPrefsStore?.saveShowRecordingFolders(show)
+    _uiState.update { state ->
+      recomputeMusicViews(
+        state = state,
+        showRecordingFolders = show,
+      )
+    }
+  }
+
+  private fun recomputeMusicViews(
+    state: MediaLibraryUiState,
+    allMusic: List<AudioItem> = state.allMusic,
+    selectedFolders: Set<String> = state.selectedMusicFolders,
+    showRecordingFolders: Boolean = state.showRecordingFolders,
+  ): MediaLibraryUiState {
+    val filteredMusic =
+      MusicFolderUtils.filterMusicTracks(
+        tracks = allMusic,
+        selectedFolders = selectedFolders,
+      )
+    val folderSummaries =
+      MusicFolderUtils.summarizeFolders(
+        tracks = allMusic,
+        includeRecordingFolders = showRecordingFolders,
+        rootLabel = rootFolderLabel,
+      )
+    return state.copy(
+      allMusic = allMusic,
+      music = filteredMusic,
+      selectedMusicFolders = selectedFolders,
+      showRecordingFolders = showRecordingFolders,
+      musicFolders = folderSummaries,
+    )
   }
 
   private fun loadVideos(isRefresh: Boolean) {
@@ -123,13 +219,16 @@ class MediaLibraryViewModel(
       }
       try {
         val loadedMusic = repository.queryMusic()
-        _uiState.update {
-          it.copy(
-            music = loadedMusic,
-            isLoadingMusic = false,
-            isRefreshingMusic = false,
-            hasLoadedMusic = true,
-            musicError = null,
+        _uiState.update { state ->
+          recomputeMusicViews(
+            state =
+              state.copy(
+                isLoadingMusic = false,
+                isRefreshingMusic = false,
+                hasLoadedMusic = true,
+                musicError = null,
+              ),
+            allMusic = loadedMusic,
           )
         }
       } catch (e: Exception) {
@@ -147,13 +246,19 @@ class MediaLibraryViewModel(
 
   class Factory(
     private val repository: MediaRepository,
+    private val folderPrefsStore: MusicFolderPrefsStore? = null,
+    private val rootFolderLabel: String = "Device Storage",
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       require(modelClass.isAssignableFrom(MediaLibraryViewModel::class.java)) {
         "Unknown ViewModel class: ${modelClass.name}"
       }
-      return MediaLibraryViewModel(repository) as T
+      return MediaLibraryViewModel(
+        repository = repository,
+        folderPrefsStore = folderPrefsStore,
+        rootFolderLabel = rootFolderLabel,
+      ) as T
     }
   }
 }

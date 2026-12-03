@@ -23,19 +23,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +59,10 @@ fun MusicListScreen(
   onRefresh: () -> Unit,
   onTrackClick: (AudioItem) -> Unit,
   modifier: Modifier = Modifier,
+  selectedFoldersCount: Int = 0,
+  hasAnyAudioOnDevice: Boolean = tracks.isNotEmpty(),
+  onOpenFolderFilter: () -> Unit = {},
+  onClearFolderFilter: () -> Unit = {},
 ) {
   PullToRefreshBox(
     isRefreshing = isRefreshing,
@@ -80,7 +89,21 @@ fun MusicListScreen(
           title = stringResource(R.string.music_error_title),
           subtitle = errorMessage,
           actionLabel = stringResource(R.string.action_retry),
+          actionIcon = Icons.Rounded.Refresh,
           onAction = onRefresh,
+        )
+      }
+
+      tracks.isEmpty() && (hasAnyAudioOnDevice || selectedFoldersCount > 0) -> {
+        MusicStatusCard(
+          title = stringResource(R.string.music_filtered_empty_title),
+          subtitle = stringResource(R.string.music_filtered_empty_subtitle),
+          actionLabel = stringResource(R.string.music_choose_folders_chip),
+          actionIcon = Icons.Rounded.FolderOpen,
+          onAction = onOpenFolderFilter,
+          secondaryActionLabel =
+            if (selectedFoldersCount > 0) stringResource(R.string.music_folders_show_all) else null,
+          onSecondaryAction = if (selectedFoldersCount > 0) onClearFolderFilter else null,
         )
       }
 
@@ -89,6 +112,7 @@ fun MusicListScreen(
           title = stringResource(R.string.music_empty_title),
           subtitle = stringResource(R.string.music_empty_subtitle),
           actionLabel = stringResource(R.string.action_refresh),
+          actionIcon = Icons.Rounded.Refresh,
           onAction = onRefresh,
         )
       }
@@ -96,9 +120,17 @@ fun MusicListScreen(
       else -> {
         LazyColumn(
           modifier = Modifier.fillMaxSize(),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          item(key = "music_folder_filter_bar") {
+            MusicFolderFilterRow(
+              selectedFoldersCount = selectedFoldersCount,
+              onOpenFolderFilter = onOpenFolderFilter,
+              onClearFolderFilter = onClearFolderFilter,
+            )
+          }
+
           items(items = tracks, key = { it.id }) { track ->
             MusicTrackRow(
               track = track,
@@ -106,6 +138,47 @@ fun MusicListScreen(
             )
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun MusicFolderFilterRow(
+  selectedFoldersCount: Int,
+  onOpenFolderFilter: () -> Unit,
+  onClearFolderFilter: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    FilterChip(
+      selected = selectedFoldersCount > 0,
+      onClick = onOpenFolderFilter,
+      leadingIcon = {
+        Icon(
+          imageVector = Icons.Rounded.Folder,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+      },
+      label = {
+        Text(
+          text =
+            if (selectedFoldersCount > 0) {
+              stringResource(R.string.music_folders_active_count, selectedFoldersCount)
+            } else {
+              stringResource(R.string.music_choose_folders_chip)
+            }
+        )
+      },
+    )
+
+    if (selectedFoldersCount > 0) {
+      TextButton(onClick = onClearFolderFilter) {
+        Text(text = stringResource(R.string.music_folders_show_all))
       }
     }
   }
@@ -176,7 +249,10 @@ private fun MusicStatusCard(
   title: String,
   subtitle: String,
   actionLabel: String,
+  actionIcon: ImageVector,
   onAction: () -> Unit,
+  secondaryActionLabel: String? = null,
+  onSecondaryAction: (() -> Unit)? = null,
 ) {
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val viewportHeight = maxHeight
@@ -238,12 +314,19 @@ private fun MusicStatusCard(
             shape = RoundedCornerShape(14.dp),
           ) {
             Icon(
-              imageVector = Icons.Rounded.Refresh,
+              imageVector = actionIcon,
               contentDescription = null,
               modifier = Modifier.size(18.dp),
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(text = actionLabel)
+          }
+
+          if (secondaryActionLabel != null && onSecondaryAction != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(onClick = onSecondaryAction) {
+              Text(text = secondaryActionLabel)
+            }
           }
         }
       }

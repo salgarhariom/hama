@@ -5,6 +5,9 @@ import androidx.annotation.StringRes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.R
+import com.example.media.MediaFormatting
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 enum class TapZone {
   LEFT,
@@ -13,6 +16,12 @@ enum class TapZone {
 }
 
 enum class VerticalDragSide {
+  LEFT_BRIGHTNESS,
+  RIGHT_VOLUME,
+}
+
+enum class GestureDragMode {
+  HORIZONTAL_SEEK,
   LEFT_BRIGHTNESS,
   RIGHT_VOLUME,
 }
@@ -48,6 +57,7 @@ enum class PlayerResizeMode(
 object PlayerGestureUtils {
 
   const val DOUBLE_TAP_SEEK_MS: Long = 10_000L
+  const val HORIZONTAL_SEEK_FULL_WIDTH_MS: Long = 90_000L
   const val MIN_BRIGHTNESS: Float = 0.01f
   const val MAX_BRIGHTNESS: Float = 1.0f
 
@@ -82,6 +92,28 @@ object PlayerGestureUtils {
     val safeCurrent = currentMs.coerceAtLeast(0L)
     val target = (safeCurrent + deltaMs).coerceAtLeast(0L)
     return if (durationMs > 0L) target.coerceAtMost(durationMs) else target
+  }
+
+  fun calculateHorizontalSeekDeltaMs(
+    totalDragX: Float,
+    containerWidth: Float,
+    maxSweepMs: Long = HORIZONTAL_SEEK_FULL_WIDTH_MS,
+  ): Long {
+    if (containerWidth <= 0f || maxSweepMs <= 0L) return 0L
+    return ((totalDragX / containerWidth) * maxSweepMs.toFloat()).roundToLong()
+  }
+
+  fun formatSeekDeltaBadge(deltaMs: Long): String {
+    val sign = if (deltaMs >= 0L) "+" else "-"
+    val formatted = MediaFormatting.formatDuration(abs(deltaMs))
+    return "[$sign$formatted]"
+  }
+
+  fun formatRemainingDuration(positionMs: Long, durationMs: Long): String {
+    val safeDuration = durationMs.coerceAtLeast(0L)
+    val safePosition = positionMs.coerceAtLeast(0L)
+    val remaining = (safeDuration - safePosition).coerceAtLeast(0L)
+    return "-${MediaFormatting.formatDuration(remaining)}"
   }
 
   fun calculateNextBrightness(

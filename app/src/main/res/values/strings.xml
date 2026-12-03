@@ -1,11 +1,11 @@
 <resources>
-    <string name="app_name">YOUR_APP_NAME</string>
+    <string name="app_name">Hama Player</string>
     <string name="tab_videos">Videos</string>
     <string name="tab_music">Music</string>
     <string name="tab_other">Other</string>
     <string name="permission_title">Media access needed</string>
-    <string name="permission_description_modern">Allow YOUR_APP_NAME to access your local videos and audio files so your media library can be displayed here.</string>
-    <string name="permission_description_legacy">Allow YOUR_APP_NAME to read device storage so your local videos and audio files can be displayed here.</string>
+    <string name="permission_description_modern">Allow Hama Player to access your local videos and audio files so your media library can be displayed here.</string>
+    <string name="permission_description_legacy">Allow Hama Player to read device storage so your local videos and audio files can be displayed here.</string>
     <string name="permission_permanently_denied">Media permission was denied. Open app settings to enable access to your local videos and audio.</string>
     <string name="action_grant_permission">Grant Media Permission</string>
     <string name="action_open_settings">Open App Settings</string>
@@ -70,7 +70,7 @@
     <string name="dev_settings_preview_label">Header Preview</string>
     <string name="dev_settings_custom_title_section">Custom App Title</string>
     <string name="dev_settings_custom_title_label">App Title</string>
-    <string name="dev_settings_custom_title_placeholder">Enter custom title (default: YOUR_APP_NAME)</string>
+    <string name="dev_settings_custom_title_placeholder">Enter custom title (default: Hama Player)</string>
     <string name="dev_settings_save_title">Save Title</string>
     <string name="dev_settings_title_saved">App title updated</string>
     <string name="dev_settings_logo_section">In-App Logo / Icon</string>
@@ -81,11 +81,31 @@
     <string name="dev_settings_launcher_section">Launcher Icon &amp; Name Preset</string>
     <string name="dev_settings_launcher_note">Android only allows switching pre-bundled launcher icons at runtime. Home screen changes may take a few seconds to refresh.</string>
     <string name="launcher_preset_default_name">Default Player</string>
-    <string name="launcher_preset_default_subtitle">YOUR_APP_NAME · Orange play icon</string>
+    <string name="launcher_preset_default_subtitle">Hama Player · Custom emblem icon</string>
     <string name="launcher_preset_gallery_name">Simple Gallery</string>
     <string name="launcher_preset_gallery_subtitle">Simple Gallery · Teal media icon</string>
     <string name="launcher_preset_cinema_name">Cinema Player</string>
     <string name="launcher_preset_cinema_subtitle">Cinema Player · Slate film icon</string>
     <string name="dev_settings_preset_active">Active</string>
     <string name="dev_settings_reset_defaults">Reset to Defaults</string>
+    <string name="music_action_folders">Folders</string>
+    <string name="music_choose_folders_chip">Choose Music Folders</string>
+    <string name="music_folders_active_count">%1$d folder(s) selected</string>
+    <string name="music_folders_show_all">Show all</string>
+    <string name="music_folders_sheet_title">Music Folders</string>
+    <string name="music_folders_sheet_subtitle">Check folders to show only songs from those locations. Common call and voice recording folders are excluded by default.</string>
+    <string name="music_folders_show_recordings">Show recording folders</string>
+    <string name="music_folders_clear_selection">Clear selection</string>
+    <string name="music_folders_select_all">Select all</string>
+    <string name="music_folders_done">Done</string>
+    <string name="music_folders_root_label">Device Storage</string>
+    <string name="music_folders_recording_badge">Recording</string>
+    <string name="music_folders_empty_list">No audio folders found. Enable \"Show recording folders\" if all audio files are inside recording directories.</string>
+    <string name="music_filtered_empty_title">No tracks match folder filter</string>
+    <string name="music_filtered_empty_subtitle">Choose music folders to include or reset to show all non-recording audio folders.</string>
+    <string name="player_toggle_time_mode">Toggle remaining or total time</string>
+    <plurals name="music_folder_track_count">
+        <item quantity="one">%1$d track</item>
+        <item quantity="other">%1$d tracks</item>
+    </plurals>
 </resources>

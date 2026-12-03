@@ -23,6 +23,7 @@ data class AudioItem(
   val sizeBytes: Long = 0L,
   val dateModifiedSeconds: Long = 0L,
   val mimeType: String = "",
+  val folderPath: String = "",
 )
 
 object MediaFormatting {

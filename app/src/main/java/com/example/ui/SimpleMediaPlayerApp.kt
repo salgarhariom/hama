@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -55,6 +57,8 @@ import com.example.R
 import com.example.media.AndroidMediaStoreRepository
 import com.example.media.AudioItem
 import com.example.media.MediaRepository
+import com.example.media.MusicFolderPrefsStore
+import com.example.media.SharedPrefsMusicFolderPrefsStore
 import com.example.media.VideoItem
 import com.example.other.DocumentFileFolderScanner
 import com.example.other.ExtensionlessFileItem
@@ -70,6 +74,7 @@ import com.example.player.toPlayableItem
 import com.example.settings.DeveloperSettingsState
 import com.example.settings.DeveloperSettingsStore
 import com.example.settings.SharedPrefsDeveloperSettingsStore
+import com.example.ui.components.MusicFoldersSheet
 import com.example.ui.components.PermissionRequestView
 import com.example.ui.navigation.MediaTab
 import com.example.ui.screens.DeveloperSettingsScreen
@@ -97,6 +102,7 @@ fun SimpleMediaPlayerApp(
   playerFactoryOverride: (() -> Player)? = null,
   developerSettingsStoreOverride: DeveloperSettingsStore? = null,
   logoPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
+  musicFolderPrefsStoreOverride: MusicFolderPrefsStore? = null,
 ) {
   val context = LocalContext.current
   val isInspectionMode = LocalInspectionMode.current
@@ -106,6 +112,7 @@ fun SimpleMediaPlayerApp(
   val unknownFolderLabel = stringResource(R.string.other_unknown_folder)
   val defaultAppName = stringResource(R.string.app_name)
   val logoReadErrorLabel = stringResource(R.string.dev_settings_logo_error)
+  val rootMusicFolderLabel = stringResource(R.string.music_folders_root_label)
   val coroutineScope = rememberCoroutineScope()
 
   val developerSettingsStore =
@@ -123,6 +130,7 @@ fun SimpleMediaPlayerApp(
     }
   var logoErrorMessage by remember { mutableStateOf<String?>(null) }
   var showDeveloperSettings by rememberSaveable { mutableStateOf(false) }
+  var showMusicFoldersSheet by rememberSaveable { mutableStateOf(false) }
 
   var selectedTab by rememberSaveable { mutableStateOf(MediaTab.VIDEOS) }
   var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
@@ -159,6 +167,12 @@ fun SimpleMediaPlayerApp(
         )
     }
 
+  val musicFolderPrefsStore =
+    remember(context, isInspectionMode, musicFolderPrefsStoreOverride) {
+      musicFolderPrefsStoreOverride
+        ?: if (!isInspectionMode) SharedPrefsMusicFolderPrefsStore(context) else null
+    }
+
   val otherScanner =
     remember(context, otherFolderScannerOverride, unknownFolderLabel) {
       otherFolderScannerOverride
@@ -169,7 +183,14 @@ fun SimpleMediaPlayerApp(
     }
 
   val libraryViewModel: MediaLibraryViewModel =
-    viewModel(factory = MediaLibraryViewModel.Factory(repository))
+    viewModel(
+      factory =
+        MediaLibraryViewModel.Factory(
+          repository = repository,
+          folderPrefsStore = musicFolderPrefsStore,
+          rootFolderLabel = rootMusicFolderLabel,
+        )
+    )
   val uiState by libraryViewModel.uiState.collectAsStateWithLifecycle()
 
   fun scanOtherFolder(treeUri: Uri) {
@@ -465,8 +486,23 @@ fun SimpleMediaPlayerApp(
           activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
         }
       },
+      onOpenMusicFolders = { showMusicFoldersSheet = true },
+      onClearMusicFolderFilter = { libraryViewModel.clearMusicFolderSelection() },
       modifier = modifier,
     )
+
+    if (showMusicFoldersSheet) {
+      MusicFoldersSheet(
+        folders = uiState.musicFolders,
+        selectedFolders = uiState.selectedMusicFolders,
+        showRecordingFolders = uiState.showRecordingFolders,
+        onToggleFolder = { libraryViewModel.toggleMusicFolder(it) },
+        onSelectAllVisible = { libraryViewModel.selectAllVisibleMusicFolders() },
+        onClearSelection = { libraryViewModel.clearMusicFolderSelection() },
+        onShowRecordingFoldersChange = { libraryViewModel.setShowRecordingFolders(it) },
+        onDismiss = { showMusicFoldersSheet = false },
+      )
+    }
   }
 }
 
@@ -493,6 +529,8 @@ fun SimpleMediaPlayerContent(
   appTitle: String? = null,
   appLogoBitmap: ImageBitmap? = null,
   onOpenDeveloperSettings: () -> Unit = {},
+  onOpenMusicFolders: () -> Unit = {},
+  onClearMusicFolderFilter: () -> Unit = {},
 ) {
   val canRefreshCurrentTab =
     when (selectedTab) {
@@ -529,6 +567,20 @@ fun SimpleMediaPlayerContent(
           }
         },
         actions = {
+          if (selectedTab == MediaTab.MUSIC && permissionStatus.hasAudioPermission) {
+            IconButton(onClick = onOpenMusicFolders) {
+              Icon(
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = stringResource(R.string.music_action_folders),
+                tint =
+                  if (uiState.selectedMusicFolders.isNotEmpty()) {
+                    MaterialTheme.colorScheme.primary
+                  } else {
+                    LocalContentColor.current
+                  },
+              )
+            }
+          }
           if (canRefreshCurrentTab) {
             IconButton(
               onClick = {
@@ -629,8 +681,12 @@ fun SimpleMediaPlayerContent(
               isLoading = uiState.isLoadingMusic,
               isRefreshing = uiState.isRefreshingMusic,
               errorMessage = uiState.musicError,
+              selectedFoldersCount = uiState.selectedMusicFolders.size,
+              hasAnyAudioOnDevice = uiState.allMusic.isNotEmpty(),
               onRefresh = onRefreshMusic,
               onTrackClick = onTrackClick,
+              onOpenFolderFilter = onOpenMusicFolders,
+              onClearFolderFilter = onClearMusicFolderFilter,
             )
 
           MediaTab.OTHER ->

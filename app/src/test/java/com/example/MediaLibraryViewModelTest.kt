@@ -3,6 +3,7 @@ package com.example
 import android.net.Uri
 import com.example.media.AudioItem
 import com.example.media.MediaRepository
+import com.example.media.MusicFolderPrefsStore
 import com.example.media.VideoItem
 import com.example.permissions.MediaPermissionStatus
 import com.example.ui.MediaLibraryViewModel
@@ -147,6 +148,78 @@ class MediaLibraryViewModelTest {
     assertTrue(viewModel.uiState.value.videos.isEmpty())
     assertFalse(viewModel.uiState.value.hasLoadedVideos)
   }
+
+  @Test
+  fun `music folder filtering excludes recordings by default and persists selected folders`() =
+    runTest {
+      Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+      val inMemoryStore =
+        object : MusicFolderPrefsStore {
+          var folders: Set<String> = emptySet()
+          var showRecordings: Boolean = false
+
+          override fun loadSelectedFolders(): Set<String> = folders
+
+          override fun saveSelectedFolders(folders: Set<String>) {
+            this.folders = folders
+          }
+
+          override fun loadShowRecordingFolders(): Boolean = showRecordings
+
+          override fun saveShowRecordingFolders(show: Boolean) {
+            this.showRecordings = show
+          }
+        }
+      val fakeRepo =
+        FakeMediaRepository(
+          videosResult = { emptyList() },
+          musicResult = {
+            listOf(
+              AudioItem(1L, Uri.EMPTY, "Pop Hit", "A", durationMs = 120_000L, folderPath = "Music/Pop"),
+              AudioItem(2L, Uri.EMPTY, "Jazz Tune", "B", durationMs = 150_000L, folderPath = "Music/Jazz"),
+              AudioItem(3L, Uri.EMPTY, "Call 001", "Phone", durationMs = 30_000L, folderPath = "MIUI/sound_recorder"),
+            )
+          },
+        )
+      val viewModel = MediaLibraryViewModel(fakeRepo, folderPrefsStore = inMemoryStore)
+
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = true,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+
+      // Default: recording excluded, both music folders shown
+      assertEquals(listOf("Pop Hit", "Jazz Tune"), viewModel.uiState.value.music.map { it.title })
+      assertEquals(listOf("Music/Jazz", "Music/Pop"), viewModel.uiState.value.musicFolders.map { it.folderPath })
+
+      // Select only Music/Pop and persist
+      viewModel.toggleMusicFolder("Music/Pop")
+      assertEquals(setOf("Music/Pop"), inMemoryStore.folders)
+      assertEquals(listOf("Pop Hit"), viewModel.uiState.value.music.map { it.title })
+
+      // Toggle recording folders visibility for the picker
+      viewModel.setShowRecordingFolders(true)
+      assertTrue(inMemoryStore.showRecordings)
+      assertTrue(viewModel.uiState.value.musicFolders.any { it.folderPath == "MIUI/sound_recorder" })
+
+      // Recreating ViewModel restores persisted selection
+      val restoredVm = MediaLibraryViewModel(fakeRepo, folderPrefsStore = inMemoryStore)
+      restoredVm.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = true,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+      assertEquals(listOf("Pop Hit"), restoredVm.uiState.value.music.map { it.title })
+    }
 
   private class FakeMediaRepository(
     private val videosResult: suspend () -> List<VideoItem>,

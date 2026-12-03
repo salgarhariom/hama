@@ -251,4 +251,34 @@ class PlaybackModelsTest {
       PlayerGestureUtils.calculateNextVolumeAccumulator(14.5f, -500f, 1000f, maxVolume = 15)
     assertEquals(15.0f, clampedMax, 0.001f)
   }
+
+  @Test
+  fun `PlayerGestureUtils calculates horizontal seek deltas badges and remaining time`() {
+    // Full screen width drag = 90s; half width right = +45s; third width left = -30s
+    assertEquals(
+      90_000L,
+      PlayerGestureUtils.calculateHorizontalSeekDeltaMs(totalDragX = 1080f, containerWidth = 1080f),
+    )
+    assertEquals(
+      45_000L,
+      PlayerGestureUtils.calculateHorizontalSeekDeltaMs(totalDragX = 500f, containerWidth = 1000f),
+    )
+    assertEquals(
+      -30_000L,
+      PlayerGestureUtils.calculateHorizontalSeekDeltaMs(totalDragX = -300f, containerWidth = 900f),
+    )
+    assertEquals(
+      0L,
+      PlayerGestureUtils.calculateHorizontalSeekDeltaMs(totalDragX = 200f, containerWidth = 0f),
+    )
+
+    assertEquals("[+00:35]", PlayerGestureUtils.formatSeekDeltaBadge(35_000L))
+    assertEquals("[-00:18]", PlayerGestureUtils.formatSeekDeltaBadge(-18_000L))
+    assertEquals("[+00:00]", PlayerGestureUtils.formatSeekDeltaBadge(0L))
+    assertEquals("[+1:05:00]", PlayerGestureUtils.formatSeekDeltaBadge(3_900_000L))
+
+    assertEquals("-01:30", PlayerGestureUtils.formatRemainingDuration(30_000L, 120_000L))
+    assertEquals("-00:00", PlayerGestureUtils.formatRemainingDuration(150_000L, 120_000L))
+    assertEquals("-00:00", PlayerGestureUtils.formatRemainingDuration(0L, 0L))
+  }
 }

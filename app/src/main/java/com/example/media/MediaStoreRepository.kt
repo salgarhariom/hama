@@ -2,6 +2,7 @@ package com.example.media
 
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.os.Build
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -85,8 +86,9 @@ class AndroidMediaStoreRepository(
   override suspend fun queryMusic(): List<AudioItem> =
     withContext(Dispatchers.IO) {
       val items = mutableListOf<AudioItem>()
-      val projection =
-        arrayOf(
+      @Suppress("DEPRECATION") val legacyDataColumn = MediaStore.Audio.Media.DATA
+      val projectionList =
+        mutableListOf(
           MediaStore.Audio.Media._ID,
           MediaStore.Audio.Media.DISPLAY_NAME,
           MediaStore.Audio.Media.TITLE,
@@ -96,7 +98,12 @@ class AndroidMediaStoreRepository(
           MediaStore.Audio.Media.SIZE,
           MediaStore.Audio.Media.DATE_MODIFIED,
           MediaStore.Audio.Media.MIME_TYPE,
+          legacyDataColumn,
         )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        projectionList.add(MediaStore.Audio.Media.RELATIVE_PATH)
+      }
+      val projection = projectionList.toTypedArray()
       val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
 
       contentResolver.query(
@@ -116,6 +123,13 @@ class AndroidMediaStoreRepository(
           val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
           val dateModifiedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
           val mimeTypeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+          val legacyDataCol = cursor.getColumnIndex(legacyDataColumn)
+          val relativePathCol =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+            } else {
+              -1
+            }
 
           while (cursor.moveToNext()) {
             val displayName =
@@ -151,6 +165,16 @@ class AndroidMediaStoreRepository(
                 rawAlbum
               }
 
+            val relativePath =
+              if (relativePathCol >= 0) cursor.getString(relativePathCol) else null
+            val legacyDataPath =
+              if (legacyDataCol >= 0) cursor.getString(legacyDataCol) else null
+            val folderPath =
+              MusicFolderUtils.extractFolderPath(
+                relativePath = relativePath,
+                legacyDataPath = legacyDataPath,
+              )
+
             val durationMs = if (durationCol >= 0) cursor.getLong(durationCol) else 0L
             val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
             val dateModified = if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L
@@ -167,6 +191,7 @@ class AndroidMediaStoreRepository(
                 sizeBytes = sizeBytes.coerceAtLeast(0L),
                 dateModifiedSeconds = dateModified,
                 mimeType = mimeType,
+                folderPath = folderPath,
               )
             )
           }

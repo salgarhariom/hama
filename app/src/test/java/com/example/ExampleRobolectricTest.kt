@@ -10,17 +10,24 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.down
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.moveBy
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.up
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -34,6 +41,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import com.example.media.AudioItem
 import com.example.media.MediaRepository
+import com.example.media.SharedPrefsMusicFolderPrefsStore
 import com.example.media.VideoItem
 import com.example.other.ExtensionlessFileItem
 import com.example.other.OtherFolderScanResult
@@ -65,17 +73,17 @@ class ExampleRobolectricTest {
   @get:Rule val composeTestRule = createComposeRule()
 
   @Test
-  fun `app name string is YOUR_APP_NAME`() {
+  fun `app name string is Hama Player`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("YOUR_APP_NAME", appName)
+    assertEquals("Hama Player", appName)
   }
 
   @Test
   fun `main activity launches without crashing`() {
     ActivityScenario.launch(MainActivity::class.java).use { scenario ->
       scenario.onActivity { activity ->
-        assertEquals("YOUR_APP_NAME", activity.title.toString())
+        assertEquals("Hama Player", activity.title.toString())
       }
     }
   }
@@ -96,7 +104,7 @@ class ExampleRobolectricTest {
       }
     }
 
-    composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Hama Player").assertIsDisplayed()
     composeTestRule.onNodeWithText("Media access needed").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("Grant Media Permission").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("Music").assertIsDisplayed()
@@ -828,7 +836,7 @@ class ExampleRobolectricTest {
       }
 
       composeTestRule.waitForIdle()
-      composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Hama Player").assertIsDisplayed()
 
       // Open Developer Settings via top-bar gear icon
       composeTestRule.onNodeWithContentDescription("Developer Settings").performClick()
@@ -891,10 +899,230 @@ class ExampleRobolectricTest {
 
       composeTestRule.onNodeWithContentDescription("Back").performClick()
       composeTestRule.waitForIdle()
-      composeTestRule.onNodeWithText("YOUR_APP_NAME").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Hama Player").assertIsDisplayed()
     } finally {
       tempImageFile.delete()
       store.resetToDefaults()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `music tab excludes recording folders by default and filters playback to selected folders`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val folderPrefs = SharedPrefsMusicFolderPrefsStore(context)
+    folderPrefs.saveSelectedFolders(emptySet())
+    folderPrefs.saveShowRecordingFolders(false)
+
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var lastPlaylistCount = -1
+    var lastStartIndex = -1
+    val trackingPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          lastPlaylistCount = mediaItems.size
+          lastStartIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun getCurrentMediaItemIndex(): Int = lastStartIndex.coerceAtLeast(0)
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> = emptyList()
+
+        override suspend fun queryMusic(): List<AudioItem> =
+          listOf(
+            AudioItem(
+              id = 1L,
+              contentUri = Uri.parse("content://media/external/audio/media/1"),
+              title = "Midnight Skyline",
+              artist = "Glass Harbor",
+              durationMs = 225_000L,
+              mimeType = "audio/mpeg",
+              folderPath = "Music/Pop",
+            ),
+            AudioItem(
+              id = 2L,
+              contentUri = Uri.parse("content://media/external/audio/media/2"),
+              title = "Dawn Echoes",
+              artist = "Glass Harbor",
+              durationMs = 190_000L,
+              mimeType = "audio/flac",
+              folderPath = "Downloads/Indie",
+            ),
+            AudioItem(
+              id = 3L,
+              contentUri = Uri.parse("content://media/external/audio/media/3"),
+              title = "Call_2026_1201",
+              artist = "Unknown",
+              durationMs = 45_000L,
+              mimeType = "audio/m4a",
+              folderPath = "MIUI/sound_recorder",
+            ),
+          )
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            playerFactoryOverride = { trackingPlayer },
+            musicFolderPrefsStoreOverride = folderPrefs,
+          )
+        }
+      }
+
+      composeTestRule.onNodeWithText("Music").performClick()
+      composeTestRule.waitForIdle()
+
+      // Non-recording tracks shown; recording track excluded by default
+      composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Dawn Echoes").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Call_2026_1201").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Choose Music Folders").assertIsDisplayed()
+
+      // Open Folders filter bottom sheet via top bar icon
+      composeTestRule.onNodeWithContentDescription("Folders").performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithText("Music Folders").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Indie").assertIsDisplayed()
+      composeTestRule.onNodeWithText("sound_recorder").assertDoesNotExist()
+
+      // Toggle "Show recording folders" reveals MIUI/sound_recorder
+      composeTestRule.onNodeWithText("Show recording folders").performClick()
+      composeTestRule.waitForIdle()
+      val sheetListMatcher =
+        hasScrollToIndexAction() and
+          (hasAnyDescendant(hasText("Pop")) or
+            hasAnyDescendant(hasText("Indie")) or
+            hasAnyDescendant(hasText("sound_recorder")))
+      composeTestRule.onNode(sheetListMatcher).performScrollToNode(hasText("sound_recorder"))
+      composeTestRule.onNodeWithText("sound_recorder").assertIsDisplayed()
+
+      // Select only Music/Pop and close sheet
+      composeTestRule.onNode(sheetListMatcher).performScrollToNode(hasText("Pop"))
+      composeTestRule.onNodeWithText("Pop").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Done").performClick()
+      composeTestRule.waitForIdle()
+
+      // Music tab now shows ONLY songs from Music/Pop and persists selection
+      assertEquals(setOf("Music/Pop"), folderPrefs.loadSelectedFolders())
+      composeTestRule.onNodeWithText("1 folder(s) selected").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Dawn Echoes").assertDoesNotExist()
+
+      // Playing the track passes only the filtered 1-item playlist to ExoPlayer
+      composeTestRule.onNodeWithText("Midnight Skyline").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(1, lastPlaylistCount)
+      assertEquals(0, lastStartIndex)
+    } finally {
+      underlyingPlayer.release()
+      folderPrefs.saveSelectedFolders(emptySet())
+      folderPrefs.saveShowRecordingFolders(false)
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 7 slim time bar toggles remaining time and horizontal swipe seeks with mx pill`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var lastSeekToMs = -1L
+    val testPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+
+        override fun getDuration(): Long = 120_000L
+
+        override fun getCurrentPosition(): Long = 30_000L
+
+        override fun seekTo(positionMs: Long) {
+          lastSeekToMs = positionMs
+        }
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          PlayerScreen(
+            playlist =
+              listOf(
+                PlayableItem(
+                  uri = Uri.parse("content://media/external/video/media/1"),
+                  displayName = "MX Gesture Clip.mkv",
+                  mimeTypeOverride = "video/x-matroska",
+                  isAudio = false,
+                )
+              ),
+            startIndex = 0,
+            onBack = {},
+            playerOverride = testPlayer,
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Slim bar renders elapsed time (00:30) and remaining time (-01:30) by default
+      composeTestRule.onNodeWithText("00:30").assertIsDisplayed()
+      composeTestRule.onNodeWithText("-01:30").assertIsDisplayed()
+
+      // Tapping remaining time toggles to total duration (02:00) and back
+      composeTestRule.onNodeWithText("-01:30").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("02:00").assertIsDisplayed()
+
+      composeTestRule.onNodeWithText("02:00").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("-01:30").assertIsDisplayed()
+
+      // Horizontal swipe across video shows live MX pill with delta badge and seeks on release
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput {
+        down(center)
+        moveBy(Offset(x = width * 0.25f, y = 0f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNode(hasText("[+", substring = true)).assertIsDisplayed()
+
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+      assertTrue(lastSeekToMs > 30_000L)
+    } finally {
+      underlyingPlayer.release()
     }
   }
 }

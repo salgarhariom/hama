@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -427,12 +428,35 @@ private fun PresetBadgeIcon(
   preset: LauncherIconPreset,
   sizeDp: Int,
 ) {
+  if (preset == LauncherIconPreset.DEFAULT) {
+    Box(
+      modifier =
+        Modifier.size(sizeDp.dp)
+          .clip(RoundedCornerShape(12.dp)),
+      contentAlignment = Alignment.Center,
+    ) {
+      Image(
+        painter = painterResource(R.drawable.hama_launcher_background),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+      Image(
+        painter = painterResource(R.drawable.hama_launcher_foreground),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+    return
+  }
+
   val containerColor: Color
   val iconTint: Color
   val icon =
     when (preset) {
       LauncherIconPreset.DEFAULT -> {
-        containerColor = Color(0xFF23293A)
+        containerColor = Color(0xFF3E0A10)
         iconTint = Color(0xFFFF7A18)
         Icons.Rounded.PlayArrow
       }

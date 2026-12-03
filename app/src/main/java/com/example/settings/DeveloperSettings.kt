@@ -50,6 +50,7 @@ data class DeveloperSettingsState(
   val customAppTitle: String = "",
   val customLogoPath: String? = null,
   val launcherPreset: LauncherIconPreset = LauncherIconPreset.DEFAULT,
+  val showHiddenFolders: Boolean = false,
 ) {
   fun resolveAppTitle(defaultTitle: String): String {
     return customAppTitle.trim().ifEmpty { defaultTitle }
@@ -66,6 +67,8 @@ interface DeveloperSettingsStore {
   fun clearCustomLogo(): DeveloperSettingsState
 
   fun selectLauncherPreset(preset: LauncherIconPreset): DeveloperSettingsState
+
+  fun setShowHiddenFolders(show: Boolean): DeveloperSettingsState
 
   fun resetToDefaults(): DeveloperSettingsState
 
@@ -85,10 +88,12 @@ class SharedPrefsDeveloperSettingsStore(
     val logoPath =
       prefs.getString(KEY_CUSTOM_LOGO_PATH, null)?.takeIf { path -> File(path).exists() }
     val preset = LauncherIconPreset.fromId(prefs.getString(KEY_LAUNCHER_PRESET_ID, null))
+    val showHidden = prefs.getBoolean(KEY_SHOW_HIDDEN_FOLDERS, false)
     return DeveloperSettingsState(
       customAppTitle = title,
       customLogoPath = logoPath,
       launcherPreset = preset,
+      showHiddenFolders = showHidden,
     )
   }
 
@@ -134,6 +139,11 @@ class SharedPrefsDeveloperSettingsStore(
   override fun selectLauncherPreset(preset: LauncherIconPreset): DeveloperSettingsState {
     applyLauncherAlias(preset)
     prefs.edit().putString(KEY_LAUNCHER_PRESET_ID, preset.id).apply()
+    return loadState()
+  }
+
+  override fun setShowHiddenFolders(show: Boolean): DeveloperSettingsState {
+    prefs.edit().putBoolean(KEY_SHOW_HIDDEN_FOLDERS, show).apply()
     return loadState()
   }
 
@@ -227,6 +237,7 @@ class SharedPrefsDeveloperSettingsStore(
     private const val KEY_CUSTOM_APP_TITLE = "custom_app_title"
     private const val KEY_CUSTOM_LOGO_PATH = "custom_logo_path"
     private const val KEY_LAUNCHER_PRESET_ID = "launcher_preset_id"
+    private const val KEY_SHOW_HIDDEN_FOLDERS = "show_hidden_folders"
     private const val LOGO_FILE_NAME = "custom_app_logo.png"
   }
 }

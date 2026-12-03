@@ -138,6 +138,66 @@ object MusicFolderUtils {
         )
       )
   }
+
+  const val ROOT_AUDIO_FOLDER_ID: String = "__ROOT_AUDIO_FOLDER__"
+
+  fun resolveAudioFolderKey(track: AudioItem): String {
+    val trimmedBucketId = track.bucketId.trim()
+    if (trimmedBucketId.isNotEmpty()) {
+      return trimmedBucketId
+    }
+    val normalizedPath = normalizeFolderPath(track.folderPath)
+    return normalizedPath.ifEmpty { ROOT_AUDIO_FOLDER_ID }
+  }
+
+  fun groupAudioFolders(
+    tracks: List<AudioItem>,
+    rootLabel: String = "Device Storage",
+  ): List<MediaFolder> {
+    if (tracks.isEmpty()) return emptyList()
+
+    return tracks
+      .groupBy { resolveAudioFolderKey(it) }
+      .mapNotNull { (folderId, folderTracks) ->
+        if (folderTracks.isEmpty()) {
+          return@mapNotNull null
+        }
+        val firstTrack = folderTracks.first()
+        val resolvedPath =
+          folderTracks.firstNotNullOfOrNull {
+            normalizeFolderPath(it.folderPath).takeIf(String::isNotEmpty)
+          } ?: ""
+        val resolvedName =
+          folderTracks.firstNotNullOfOrNull {
+            it.bucketDisplayName.trim().takeIf(String::isNotEmpty)
+          } ?: folderDisplayName(resolvedPath, rootLabel = rootLabel)
+        val totalDuration = folderTracks.sumOf { it.durationMs.coerceAtLeast(0L) }
+
+        MediaFolder(
+          id = folderId,
+          name = resolvedName,
+          path = resolvedPath,
+          itemCount = folderTracks.size,
+          totalDurationMs = totalDuration,
+          previewUri = firstTrack.contentUri,
+        )
+      }
+      .sortedWith(
+        compareBy<MediaFolder>(
+          { it.name.lowercase(Locale.US) },
+          { it.path.lowercase(Locale.US) },
+          { it.id },
+        )
+      )
+  }
+
+  fun tracksInFolder(
+    tracks: List<AudioItem>,
+    folderId: String?,
+  ): List<AudioItem> {
+    if (folderId.isNullOrBlank() || tracks.isEmpty()) return emptyList()
+    return tracks.filter { resolveAudioFolderKey(it) == folderId }
+  }
 }
 
 interface MusicFolderPrefsStore {

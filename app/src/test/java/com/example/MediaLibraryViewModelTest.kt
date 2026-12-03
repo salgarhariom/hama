@@ -221,6 +221,310 @@ class MediaLibraryViewModelTest {
       assertEquals(listOf("Pop Hit"), restoredVm.uiState.value.music.map { it.title })
     }
 
+  @Test
+  fun `video folders group videos open close preserve on refresh and clear deleted or revoked`() =
+    runTest {
+      Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+      var includeMovies = true
+      val fakeRepo =
+        FakeMediaRepository(
+          videosResult = {
+            buildList {
+              add(
+                VideoItem(
+                  id = 1L,
+                  contentUri = Uri.parse("content://media/external/video/media/1"),
+                  title = "Cam 1",
+                  durationMs = 15_000L,
+                  bucketId = "b_cam",
+                  bucketDisplayName = "Camera",
+                  folderPath = "DCIM/Camera",
+                )
+              )
+              add(
+                VideoItem(
+                  id = 2L,
+                  contentUri = Uri.parse("content://media/external/video/media/2"),
+                  title = "Cam 2",
+                  durationMs = 25_000L,
+                  bucketId = "b_cam",
+                  bucketDisplayName = "Camera",
+                  folderPath = "DCIM/Camera",
+                )
+              )
+              if (includeMovies) {
+                add(
+                  VideoItem(
+                    id = 3L,
+                    contentUri = Uri.parse("content://media/external/video/media/3"),
+                    title = "Trailer",
+                    durationMs = 90_000L,
+                    bucketId = "b_mov",
+                    bucketDisplayName = "Movies",
+                    folderPath = "Movies",
+                  )
+                )
+              }
+            }
+          },
+          musicResult = { emptyList() },
+        )
+      val viewModel = MediaLibraryViewModel(fakeRepo)
+
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = true,
+          hasAudioPermission = false,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+
+      assertEquals(listOf("Camera", "Movies"), viewModel.uiState.value.videoFolders.map { it.name })
+      assertNull(viewModel.uiState.value.selectedVideoFolderId)
+
+      viewModel.openVideoFolder("b_mov")
+      assertEquals("Movies", viewModel.uiState.value.selectedVideoFolder?.name)
+      assertEquals(listOf("Trailer"), viewModel.uiState.value.videosInSelectedFolder.map { it.title })
+
+      // Refresh while folder still exists retains selection
+      viewModel.refreshVideos()
+      advanceUntilIdle()
+      assertEquals("b_mov", viewModel.uiState.value.selectedVideoFolderId)
+
+      // Refresh after folder becomes empty clears selection so user isn't stuck in empty folder
+      includeMovies = false
+      viewModel.refreshVideos()
+      advanceUntilIdle()
+      assertNull(viewModel.uiState.value.selectedVideoFolderId)
+      assertEquals(listOf("Camera"), viewModel.uiState.value.videoFolders.map { it.name })
+
+      // Open Camera then close cleanly
+      viewModel.openVideoFolder("b_cam")
+      assertEquals(2, viewModel.uiState.value.videosInSelectedFolder.size)
+      viewModel.closeVideoFolder()
+      assertNull(viewModel.uiState.value.selectedVideoFolderId)
+
+      // Revoking permission clears folders and active selection
+      viewModel.openVideoFolder("b_cam")
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = false,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+      assertTrue(viewModel.uiState.value.videoFolders.isEmpty())
+      assertNull(viewModel.uiState.value.selectedVideoFolderId)
+    }
+
+  @Test
+  fun `music folder navigation opens closes clears deselected folder and clears on revocation`() =
+    runTest {
+      Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+      val fakeRepo =
+        FakeMediaRepository(
+          videosResult = { emptyList() },
+          musicResult = {
+            listOf(
+              AudioItem(
+                id = 1L,
+                contentUri = Uri.parse("content://media/external/audio/media/1"),
+                title = "Pop Song",
+                artist = "Artist 1",
+                durationMs = 100_000L,
+                bucketId = "b_pop",
+                bucketDisplayName = "Pop",
+                folderPath = "Music/Pop",
+              ),
+              AudioItem(
+                id = 2L,
+                contentUri = Uri.parse("content://media/external/audio/media/2"),
+                title = "Jazz Song",
+                artist = "Artist 2",
+                durationMs = 140_000L,
+                bucketId = "b_jazz",
+                bucketDisplayName = "Jazz",
+                folderPath = "Music/Jazz",
+              ),
+              AudioItem(
+                id = 3L,
+                contentUri = Uri.parse("content://media/external/audio/media/3"),
+                title = "Call Rec 1",
+                artist = "Phone",
+                durationMs = 30_000L,
+                bucketId = "b_rec",
+                bucketDisplayName = "Recordings",
+                folderPath = "Recordings",
+              ),
+            )
+          },
+        )
+      val viewModel = MediaLibraryViewModel(fakeRepo)
+
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = true,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+
+      // Allowed audio folders omit "Recordings" by default
+      assertEquals(listOf("Jazz", "Pop"), viewModel.uiState.value.audioFolders.map { it.name })
+      assertNull(viewModel.uiState.value.selectedMusicFolderId)
+
+      viewModel.openMusicFolder("b_jazz")
+      assertEquals("Jazz", viewModel.uiState.value.selectedMusicFolder?.name)
+      assertEquals(listOf("Jazz Song"), viewModel.uiState.value.tracksInSelectedMusicFolder.map { it.title })
+
+      // Filtering strictly to Music/Pop clears selectedMusicFolderId for b_jazz since it is no longer allowed
+      viewModel.toggleMusicFolder("Music/Pop")
+      assertNull(viewModel.uiState.value.selectedMusicFolderId)
+      assertEquals(listOf("Pop"), viewModel.uiState.value.audioFolders.map { it.name })
+
+      // Opening Pop and closing returns cleanly
+      viewModel.openMusicFolder("b_pop")
+      assertEquals(listOf("Pop Song"), viewModel.uiState.value.tracksInSelectedMusicFolder.map { it.title })
+      viewModel.closeMusicFolder()
+      assertNull(viewModel.uiState.value.selectedMusicFolderId)
+
+      // Revoking audio permission clears audioFolders and selectedMusicFolderId
+      viewModel.openMusicFolder("b_pop")
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = false,
+          hasAudioPermission = false,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+      assertTrue(viewModel.uiState.value.audioFolders.isEmpty())
+      assertNull(viewModel.uiState.value.selectedMusicFolderId)
+    }
+
+  @Test
+  fun `showHiddenFolders excludes dot folders when OFF and live-refreshes Videos and Music when toggled`() =
+    runTest {
+      Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+      var videoQueries = 0
+      var musicQueries = 0
+      val fakeRepo =
+        object : MediaRepository {
+          override suspend fun queryVideos(): List<VideoItem> = queryVideos(includeHiddenFolders = false)
+
+          override suspend fun queryMusic(): List<AudioItem> = queryMusic(includeHiddenFolders = false)
+
+          override suspend fun queryVideos(includeHiddenFolders: Boolean): List<VideoItem> {
+            videoQueries++
+            return buildList {
+              add(
+                VideoItem(
+                  id = 1L,
+                  contentUri = Uri.parse("content://media/external/video/media/1"),
+                  title = "Public Reel",
+                  durationMs = 20_000L,
+                  bucketId = "b_pub",
+                  bucketDisplayName = "Movies",
+                  folderPath = "Movies",
+                )
+              )
+              if (includeHiddenFolders) {
+                add(
+                  VideoItem(
+                    id = -101L,
+                    contentUri = Uri.parse("file:///storage/emulated/0/Movies/.secret/SecretReel.mp4"),
+                    title = "Secret Reel",
+                    durationMs = 30_000L,
+                    bucketId = "Movies/.secret",
+                    bucketDisplayName = ".secret",
+                    folderPath = "Movies/.secret",
+                  )
+                )
+              }
+            }
+          }
+
+          override suspend fun queryMusic(includeHiddenFolders: Boolean): List<AudioItem> {
+            musicQueries++
+            return buildList {
+              add(
+                AudioItem(
+                  id = 10L,
+                  contentUri = Uri.parse("content://media/external/audio/media/10"),
+                  title = "Public Song",
+                  artist = "Artist",
+                  durationMs = 100_000L,
+                  bucketId = "b_music",
+                  bucketDisplayName = "Pop",
+                  folderPath = "Music/Pop",
+                )
+              )
+              if (includeHiddenFolders) {
+                add(
+                  AudioItem(
+                    id = -201L,
+                    contentUri = Uri.parse("file:///storage/emulated/0/.vault/HiddenSong.mp3"),
+                    title = "Hidden Song",
+                    artist = "Unknown",
+                    durationMs = 90_000L,
+                    bucketId = ".vault",
+                    bucketDisplayName = ".vault",
+                    folderPath = ".vault",
+                  )
+                )
+              }
+            }
+          }
+        }
+
+      val viewModel = MediaLibraryViewModel(fakeRepo, initialShowHiddenFolders = false)
+      viewModel.syncPermissionsAndPrefetch(
+        MediaPermissionStatus(
+          hasVideoPermission = true,
+          hasAudioPermission = true,
+          isPartialVideoOnly = false,
+          isAndroid13Plus = true,
+        )
+      )
+      advanceUntilIdle()
+
+      // Default OFF: hidden folders excluded
+      assertEquals(listOf("Movies"), viewModel.uiState.value.videoFolders.map { it.name })
+      assertEquals(listOf("Pop"), viewModel.uiState.value.audioFolders.map { it.name })
+      assertEquals(1, videoQueries)
+      assertEquals(1, musicQueries)
+
+      // Toggle ON -> triggers live refresh & includes hidden folders
+      viewModel.setShowHiddenFolders(true)
+      advanceUntilIdle()
+
+      assertEquals(2, videoQueries)
+      assertEquals(2, musicQueries)
+      assertEquals(listOf(".secret", "Movies"), viewModel.uiState.value.videoFolders.map { it.name })
+      assertEquals(listOf(".vault", "Pop"), viewModel.uiState.value.audioFolders.map { it.name })
+
+      // Open hidden folder, then toggle OFF -> closes hidden folder and excludes it
+      viewModel.openVideoFolder("Movies/.secret")
+      viewModel.openMusicFolder(".vault")
+      assertEquals(".secret", viewModel.uiState.value.selectedVideoFolder?.name)
+      assertEquals(".vault", viewModel.uiState.value.selectedMusicFolder?.name)
+
+      viewModel.setShowHiddenFolders(false)
+      advanceUntilIdle()
+
+      assertNull(viewModel.uiState.value.selectedVideoFolderId)
+      assertNull(viewModel.uiState.value.selectedMusicFolderId)
+      assertEquals(listOf("Movies"), viewModel.uiState.value.videoFolders.map { it.name })
+      assertEquals(listOf("Pop"), viewModel.uiState.value.audioFolders.map { it.name })
+    }
+
   private class FakeMediaRepository(
     private val videosResult: suspend () -> List<VideoItem>,
     private val musicResult: suspend () -> List<AudioItem>,

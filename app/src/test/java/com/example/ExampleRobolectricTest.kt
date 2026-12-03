@@ -6,15 +6,21 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.down
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.moveBy
@@ -160,13 +166,25 @@ class ExampleRobolectricTest {
     }
 
     composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Device Storage").assertIsDisplayed()
+    composeTestRule.onNodeWithText("2 videos", substring = true).assertIsDisplayed()
+    composeTestRule.onNodeWithText("Coastal Drone Reel").assertDoesNotExist()
+
+    composeTestRule.onNodeWithText("Device Storage").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithText("Coastal Drone Reel").assertIsDisplayed()
     composeTestRule.onNodeWithText("04:12").assertIsDisplayed()
     composeTestRule.onNodeWithText("Studio Session").assertIsDisplayed()
     composeTestRule.onNodeWithText("01:35").assertIsDisplayed()
 
-    // Switch to Music tab
+    // Switch to Music tab (folder-first)
     composeTestRule.onNodeWithText("Music").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Device Storage").assertIsDisplayed()
+    composeTestRule.onNodeWithText("1 song", substring = true).assertIsDisplayed()
+    composeTestRule.onNodeWithText("Midnight Skyline").assertDoesNotExist()
+
+    composeTestRule.onNodeWithText("Device Storage").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
     composeTestRule.onNodeWithText("Glass Harbor").assertIsDisplayed()
@@ -302,6 +320,8 @@ class ExampleRobolectricTest {
       }
 
       composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Device Storage").performClick()
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithText("Studio Session").performClick()
       composeTestRule.waitForIdle()
 
@@ -311,11 +331,13 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithContentDescription("Back").performClick()
       composeTestRule.waitForIdle()
 
-      // Returns to Videos tab
+      // Returns to Videos folder view
       composeTestRule.onNodeWithText("Coastal Drone Reel").assertIsDisplayed()
 
-      // Switch to Music tab and tap track
+      // Switch to Music tab, open folder, and tap track
       composeTestRule.onNodeWithText("Music").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Device Storage").performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithText("Midnight Skyline").performClick()
       composeTestRule.waitForIdle()
@@ -329,7 +351,7 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithContentDescription("Back").performClick()
       composeTestRule.waitForIdle()
 
-      // Returns to Music tab
+      // Returns to Music folder view
       composeTestRule.onNodeWithText("Dawn Echoes").assertIsDisplayed()
     } finally {
       underlyingPlayer.release()
@@ -780,6 +802,11 @@ class ExampleRobolectricTest {
       }
 
       composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Device Storage").assertIsDisplayed()
+      composeTestRule.onNodeWithText("20 videos", substring = true).assertIsDisplayed()
+      composeTestRule.onNodeWithText("Device Storage").performClick()
+      composeTestRule.waitForIdle()
+
       composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Clip Number 15"))
       composeTestRule.onNodeWithText("Clip Number 15").performClick()
       composeTestRule.waitForIdle()
@@ -995,9 +1022,10 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithText("Music").performClick()
       composeTestRule.waitForIdle()
 
-      // Non-recording tracks shown; recording track excluded by default
-      composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
-      composeTestRule.onNodeWithText("Dawn Echoes").assertIsDisplayed()
+      // Non-recording music folders shown; recording folder and flat songs excluded by default
+      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Indie").assertIsDisplayed()
+      composeTestRule.onNodeWithText("sound_recorder").assertDoesNotExist()
       composeTestRule.onNodeWithText("Call_2026_1201").assertDoesNotExist()
       composeTestRule.onNodeWithText("Choose Music Folders").assertIsDisplayed()
 
@@ -1005,36 +1033,41 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithContentDescription("Folders").performClick()
       composeTestRule.waitForIdle()
 
+      val inMusicSheet = hasAnyAncestor(hasTestTag("music_folders_sheet"))
       composeTestRule.onNodeWithText("Music Folders").assertIsDisplayed()
-      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
-      composeTestRule.onNodeWithText("Indie").assertIsDisplayed()
-      composeTestRule.onNodeWithText("sound_recorder").assertDoesNotExist()
+      composeTestRule.onNode(inMusicSheet and hasText("Pop")).assertIsDisplayed()
+      composeTestRule.onNode(inMusicSheet and hasText("Indie")).assertIsDisplayed()
+      composeTestRule.onNode(inMusicSheet and hasText("sound_recorder")).assertDoesNotExist()
 
       // Toggle "Show recording folders" reveals MIUI/sound_recorder
       composeTestRule.onNodeWithText("Show recording folders").performClick()
       composeTestRule.waitForIdle()
       val sheetListMatcher =
-        hasScrollToIndexAction() and
+        inMusicSheet and
+          hasScrollToIndexAction() and
           (hasAnyDescendant(hasText("Pop")) or
             hasAnyDescendant(hasText("Indie")) or
             hasAnyDescendant(hasText("sound_recorder")))
       composeTestRule.onNode(sheetListMatcher).performScrollToNode(hasText("sound_recorder"))
-      composeTestRule.onNodeWithText("sound_recorder").assertIsDisplayed()
+      composeTestRule.onNode(inMusicSheet and hasText("sound_recorder")).assertIsDisplayed()
 
       // Select only Music/Pop and close sheet
       composeTestRule.onNode(sheetListMatcher).performScrollToNode(hasText("Pop"))
-      composeTestRule.onNodeWithText("Pop").performClick()
+      composeTestRule.onNode(inMusicSheet and hasText("Pop")).performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithText("Done").performClick()
       composeTestRule.waitForIdle()
 
-      // Music tab now shows ONLY songs from Music/Pop and persists selection
+      // Music tab now shows ONLY Music/Pop folder and persists selection
       assertEquals(setOf("Music/Pop"), folderPrefs.loadSelectedFolders())
       composeTestRule.onNodeWithText("1 folder(s) selected").assertIsDisplayed()
-      composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
-      composeTestRule.onNodeWithText("Dawn Echoes").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Indie").assertDoesNotExist()
 
-      // Playing the track passes only the filtered 1-item playlist to ExoPlayer
+      // Open Pop folder and play the track -> passes only the filtered 1-item playlist
+      composeTestRule.onNodeWithText("Pop").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Midnight Skyline").assertIsDisplayed()
       composeTestRule.onNodeWithText("Midnight Skyline").performClick()
       composeTestRule.waitForIdle()
       assertEquals(1, lastPlaylistCount)
@@ -1123,6 +1156,448 @@ class ExampleRobolectricTest {
       assertTrue(lastSeekToMs > 30_000L)
     } finally {
       underlyingPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 9 folder-first videos tab opens folder handles system back and scopes playlist to folder`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var lastPlaylistCount = -1
+    var lastStartIndex = -1
+    val trackingPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          lastPlaylistCount = mediaItems.size
+          lastStartIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun getCurrentMediaItemIndex(): Int = lastStartIndex.coerceAtLeast(0)
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> =
+          listOf(
+            VideoItem(
+              id = 1L,
+              contentUri = Uri.parse("content://media/external/video/media/1"),
+              title = "Camera Walk",
+              durationMs = 45_000L,
+              mimeType = "video/mp4",
+              bucketId = "bucket_camera",
+              bucketDisplayName = "Camera",
+              folderPath = "DCIM/Camera",
+            ),
+            VideoItem(
+              id = 2L,
+              contentUri = Uri.parse("content://media/external/video/media/2"),
+              title = "Camera Sunset",
+              durationMs = 80_000L,
+              mimeType = "video/mp4",
+              bucketId = "bucket_camera",
+              bucketDisplayName = "Camera",
+              folderPath = "DCIM/Camera",
+            ),
+            VideoItem(
+              id = 3L,
+              contentUri = Uri.parse("content://media/external/video/media/3"),
+              title = "Cinema Feature",
+              durationMs = 150_000L,
+              mimeType = "video/x-matroska",
+              bucketId = "bucket_movies",
+              bucketDisplayName = "Movies",
+              folderPath = "Movies",
+            ),
+          )
+
+        override suspend fun queryMusic(): List<AudioItem> = emptyList()
+      }
+
+    var backDispatcher: OnBackPressedDispatcher? = null
+
+    try {
+      composeTestRule.setContent {
+        backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            playerFactoryOverride = { trackingPlayer },
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Folder list is shown first; individual video titles are hidden until a folder is opened
+      composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
+      composeTestRule.onNodeWithText("2 videos", substring = true).assertIsDisplayed()
+      composeTestRule.onNodeWithText("Movies").assertIsDisplayed()
+      composeTestRule.onNodeWithText("1 video", substring = true).assertIsDisplayed()
+      composeTestRule.onNodeWithText("Camera Walk").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Cinema Feature").assertDoesNotExist()
+
+      // Tap "Camera" folder -> top bar updates and only Camera videos render
+      composeTestRule.onNodeWithText("Camera").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Back").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Camera Walk").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Camera Sunset").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Cinema Feature").assertDoesNotExist()
+
+      // System Back inside folder returns to folder list
+      composeTestRule.runOnUiThread { backDispatcher?.onBackPressed() }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Movies").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Camera Walk").assertDoesNotExist()
+
+      // Re-open Camera, play second video -> playlist contains ONLY the 2 Camera videos starting at index 1
+      composeTestRule.onNodeWithText("Camera").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Camera Sunset").performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(2, lastPlaylistCount)
+      assertEquals(1, lastStartIndex)
+      composeTestRule.onNodeWithText("Camera Sunset").assertIsDisplayed()
+      composeTestRule.onNodeWithText("2 / 2").assertIsDisplayed()
+
+      // Back from player returns to Camera folder; top-bar Back returns to folder list
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Camera Walk").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Movies").assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 10 folder-first music tab excludes recordings handles system back and scopes playlist`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val folderPrefs = SharedPrefsMusicFolderPrefsStore(context)
+    folderPrefs.saveSelectedFolders(emptySet())
+    folderPrefs.saveShowRecordingFolders(false)
+
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var lastPlaylistCount = -1
+    var lastStartIndex = -1
+    val trackingPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          lastPlaylistCount = mediaItems.size
+          lastStartIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun getCurrentMediaItemIndex(): Int = lastStartIndex.coerceAtLeast(0)
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> = emptyList()
+
+        override suspend fun queryMusic(): List<AudioItem> =
+          listOf(
+            AudioItem(
+              id = 1L,
+              contentUri = Uri.parse("content://media/external/audio/media/1"),
+              title = "Neon Drive",
+              artist = "Artist One",
+              durationMs = 195_000L,
+              mimeType = "audio/mpeg",
+              bucketId = "b_synth",
+              bucketDisplayName = "Synthwave",
+              folderPath = "Music/Synthwave",
+            ),
+            AudioItem(
+              id = 2L,
+              contentUri = Uri.parse("content://media/external/audio/media/2"),
+              title = "City Lights",
+              artist = "Artist Two",
+              durationMs = 210_000L,
+              mimeType = "audio/flac",
+              bucketId = "b_synth",
+              bucketDisplayName = "Synthwave",
+              folderPath = "Music/Synthwave",
+            ),
+            AudioItem(
+              id = 3L,
+              contentUri = Uri.parse("content://media/external/audio/media/3"),
+              title = "Blue Note",
+              artist = "Quartet",
+              durationMs = 240_000L,
+              mimeType = "audio/ogg",
+              bucketId = "b_jazz",
+              bucketDisplayName = "Jazz",
+              folderPath = "Music/Jazz",
+            ),
+            AudioItem(
+              id = 4L,
+              contentUri = Uri.parse("content://media/external/audio/media/4"),
+              title = "Call_Rec_09",
+              artist = "Unknown",
+              durationMs = 42_000L,
+              mimeType = "audio/m4a",
+              bucketId = "b_call",
+              bucketDisplayName = "Call Recordings",
+              folderPath = "Recordings/Call Recordings",
+            ),
+          )
+      }
+
+    var backDispatcher: OnBackPressedDispatcher? = null
+
+    try {
+      composeTestRule.setContent {
+        backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            playerFactoryOverride = { trackingPlayer },
+            musicFolderPrefsStoreOverride = folderPrefs,
+          )
+        }
+      }
+
+      composeTestRule.onNodeWithText("Music").performClick()
+      composeTestRule.waitForIdle()
+
+      // Music folder list shown first; recording folder & individual songs hidden by default
+      composeTestRule.onNodeWithText("Synthwave").assertIsDisplayed()
+      composeTestRule.onNodeWithText("2 songs", substring = true).assertIsDisplayed()
+      composeTestRule.onNodeWithText("Jazz").assertIsDisplayed()
+      composeTestRule.onNodeWithText("1 song", substring = true).assertIsDisplayed()
+      composeTestRule.onNodeWithText("Call Recordings").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Neon Drive").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Blue Note").assertDoesNotExist()
+      composeTestRule.onNodeWithContentDescription("Folders").assertIsDisplayed()
+
+      // Tap Synthwave -> top bar shows folder name + Back + Folders icon; only Synthwave songs show
+      composeTestRule.onNodeWithText("Synthwave").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Synthwave").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Back").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Folders").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Neon Drive").assertIsDisplayed()
+      composeTestRule.onNodeWithText("City Lights").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Blue Note").assertDoesNotExist()
+
+      // System Back inside Music folder returns to Music folder list
+      composeTestRule.runOnUiThread { backDispatcher?.onBackPressed() }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Jazz").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Neon Drive").assertDoesNotExist()
+
+      // Re-open Synthwave and tap 2nd song -> playlist contains ONLY the 2 Synthwave songs starting at index 1
+      composeTestRule.onNodeWithText("Synthwave").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("City Lights").performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(2, lastPlaylistCount)
+      assertEquals(1, lastStartIndex)
+      composeTestRule.onNodeWithText("Audio Playback").assertIsDisplayed()
+      assertEquals(
+        2,
+        composeTestRule.onAllNodesWithText("2 / 2").fetchSemanticsNodes().size,
+      )
+
+      // Back from PlayerScreen returns to Synthwave folder; top-bar Back returns to Music folder list
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Neon Drive").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Jazz").assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
+      folderPrefs.saveSelectedFolders(emptySet())
+      folderPrefs.saveShowRecordingFolders(false)
+    }
+  }
+
+  @Test
+  fun `stage 11 show hidden folders toggle in developer settings persists and live refreshes tabs`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val devStore = SharedPrefsDeveloperSettingsStore(context)
+    devStore.resetToDefaults()
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> =
+          listOf(
+            VideoItem(
+              id = 1L,
+              contentUri = Uri.parse("content://media/external/video/media/1"),
+              title = "Park Walk",
+              durationMs = 45_000L,
+              bucketId = "b_cam",
+              bucketDisplayName = "Camera",
+              folderPath = "DCIM/Camera",
+            ),
+            VideoItem(
+              id = 2L,
+              contentUri = Uri.parse("content://media/external/video/media/2"),
+              title = "Secret Clip",
+              durationMs = 30_000L,
+              bucketId = "b_priv",
+              bucketDisplayName = ".Private",
+              folderPath = "Movies/.Private",
+            ),
+          )
+
+        override suspend fun queryMusic(): List<AudioItem> =
+          listOf(
+            AudioItem(
+              id = 10L,
+              contentUri = Uri.parse("content://media/external/audio/media/10"),
+              title = "Skyline",
+              artist = "Glass Harbor",
+              durationMs = 180_000L,
+              bucketId = "b_pop",
+              bucketDisplayName = "Pop",
+              folderPath = "Music/Pop",
+            ),
+            AudioItem(
+              id = 11L,
+              contentUri = Uri.parse("content://media/external/audio/media/11"),
+              title = "Hidden Track",
+              artist = "Unknown",
+              durationMs = 90_000L,
+              bucketId = "b_vault",
+              bucketDisplayName = ".Vault",
+              folderPath = ".Vault",
+            ),
+          )
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            developerSettingsStoreOverride = devStore,
+            hasAllFilesAccessOverride = false,
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Default OFF: hidden video & music folders excluded
+      composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
+      composeTestRule.onNodeWithText(".Private").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Music").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
+      composeTestRule.onNodeWithText(".Vault").assertDoesNotExist()
+
+      // Open Developer Settings and verify Show hidden folders is OFF by default + helper text
+      composeTestRule.onNodeWithContentDescription("Developer Settings").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Show hidden folders"))
+      composeTestRule.onNodeWithText("Show hidden folders").assertIsDisplayed()
+      composeTestRule
+        .onNodeWithText("Include folders starting with '.' (dot) in Videos and Music.")
+        .assertIsDisplayed()
+      composeTestRule
+        .onNodeWithTag("show_hidden_folders_switch", useUnmergedTree = true)
+        .assertIsOff()
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Allow All Files Access for '.' folders"))
+      composeTestRule
+        .onNodeWithText("Allow All Files Access for '.' folders")
+        .assertIsDisplayed()
+
+      // Toggle ON and verify persistence
+      composeTestRule.onNodeWithText("Show hidden folders").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNodeWithTag("show_hidden_folders_switch", useUnmergedTree = true)
+        .assertIsOn()
+      assertTrue(devStore.loadState().showHiddenFolders)
+
+      // Return -> both Music and Videos show hidden dot folders after live refresh
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText(".Vault").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Pop").assertIsDisplayed()
+
+      composeTestRule.onNodeWithText("Videos").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText(".Private").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
+
+      // Toggle OFF again -> hidden folders disappear live
+      composeTestRule.onNodeWithContentDescription("Developer Settings").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNode(hasScrollToIndexAction())
+        .performScrollToNode(hasText("Show hidden folders"))
+      composeTestRule.onNodeWithText("Show hidden folders").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNodeWithTag("show_hidden_folders_switch", useUnmergedTree = true)
+        .assertIsOff()
+
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText(".Private").assertDoesNotExist()
+      composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
+    } finally {
+      devStore.resetToDefaults()
     }
   }
 }

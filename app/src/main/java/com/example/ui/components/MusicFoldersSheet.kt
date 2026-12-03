@@ -35,6 +35,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -63,7 +64,11 @@ fun MusicFoldersSheet(
     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
   ) {
     Column(
-      modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp),
+      modifier =
+        Modifier.fillMaxWidth()
+          .testTag("music_folders_sheet")
+          .navigationBarsPadding()
+          .padding(bottom = 16.dp),
     ) {
       Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),

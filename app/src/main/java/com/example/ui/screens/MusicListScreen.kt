@@ -23,8 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,13 +43,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.media.AudioItem
+import com.example.media.MediaFolder
 import com.example.media.MediaFormatting
+import com.example.media.MusicFolderUtils
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,11 +65,30 @@ fun MusicListScreen(
   onRefresh: () -> Unit,
   onTrackClick: (AudioItem) -> Unit,
   modifier: Modifier = Modifier,
+  audioFolders: List<MediaFolder> = emptyList(),
+  selectedFolder: MediaFolder? = null,
+  onFolderClick: (MediaFolder) -> Unit = {},
   selectedFoldersCount: Int = 0,
   hasAnyAudioOnDevice: Boolean = tracks.isNotEmpty(),
   onOpenFolderFilter: () -> Unit = {},
   onClearFolderFilter: () -> Unit = {},
 ) {
+  val effectiveFolders =
+    if (audioFolders.isNotEmpty() || tracks.isEmpty()) {
+      audioFolders
+    } else {
+      MusicFolderUtils.groupAudioFolders(
+        tracks = tracks,
+        rootLabel = stringResource(R.string.music_folders_root_label),
+      )
+    }
+
+  val folderTracks =
+    if (selectedFolder != null) {
+      MusicFolderUtils.tracksInFolder(tracks, selectedFolder.id)
+    } else {
+      emptyList()
+    }
   PullToRefreshBox(
     isRefreshing = isRefreshing,
     onRefresh = onRefresh,
@@ -107,7 +132,7 @@ fun MusicListScreen(
         )
       }
 
-      tracks.isEmpty() -> {
+      tracks.isEmpty() || (selectedFolder == null && effectiveFolders.isEmpty()) -> {
         MusicStatusCard(
           title = stringResource(R.string.music_empty_title),
           subtitle = stringResource(R.string.music_empty_subtitle),
@@ -117,7 +142,7 @@ fun MusicListScreen(
         )
       }
 
-      else -> {
+      selectedFolder == null -> {
         LazyColumn(
           modifier = Modifier.fillMaxSize(),
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -131,7 +156,22 @@ fun MusicListScreen(
             )
           }
 
-          items(items = tracks, key = { it.id }) { track ->
+          items(items = effectiveFolders, key = { it.id }) { folder ->
+            AudioFolderCard(
+              folder = folder,
+              onClick = { onFolderClick(folder) },
+            )
+          }
+        }
+      }
+
+      else -> {
+        LazyColumn(
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          items(items = folderTracks, key = { it.id }) { track ->
             MusicTrackRow(
               track = track,
               onClick = { onTrackClick(track) },
@@ -139,6 +179,89 @@ fun MusicListScreen(
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun AudioFolderCard(
+  folder: MediaFolder,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        modifier = Modifier.size(50.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Rounded.LibraryMusic,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(25.dp),
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.width(14.dp))
+
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = folder.name,
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+
+        Spacer(modifier = Modifier.height(2.dp))
+
+        val countText =
+          pluralStringResource(R.plurals.music_folder_song_count, folder.itemCount, folder.itemCount)
+        val metaText =
+          if (folder.totalDurationMs > 0L) {
+            "$countText · ${MediaFormatting.formatDuration(folder.totalDurationMs)}"
+          } else {
+            countText
+          }
+        Text(
+          text = metaText,
+          style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+
+        if (folder.path.isNotBlank() && !folder.path.equals(folder.name, ignoreCase = true)) {
+          Spacer(modifier = Modifier.height(2.dp))
+          Text(
+            text = folder.path,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.width(8.dp))
+
+      Icon(
+        imageVector = Icons.Rounded.ChevronRight,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
   }
 }

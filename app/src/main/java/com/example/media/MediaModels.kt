@@ -11,6 +11,20 @@ data class VideoItem(
   val sizeBytes: Long = 0L,
   val dateModifiedSeconds: Long = 0L,
   val mimeType: String = "",
+  val bucketId: String = "",
+  val bucketDisplayName: String = "",
+  val folderPath: String = "",
+  val fileName: String = "",
+)
+
+data class MediaFolder(
+  val id: String,
+  val name: String,
+  val path: String,
+  val itemCount: Int,
+  val totalDurationMs: Long,
+  val previewUri: Uri?,
+  val previewVideoId: Long? = null,
 )
 
 data class AudioItem(
@@ -23,10 +37,16 @@ data class AudioItem(
   val sizeBytes: Long = 0L,
   val dateModifiedSeconds: Long = 0L,
   val mimeType: String = "",
+  val bucketId: String = "",
+  val bucketDisplayName: String = "",
   val folderPath: String = "",
+  val fileName: String = "",
 )
 
 object MediaFormatting {
+
+  val SUPPORTED_VIDEO_EXTENSIONS =
+    setOf("mp4", "mkv", "webm", "avi", "mov", "3gp", "ts", "m4v", "flv", "wmv")
 
   val SUPPORTED_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg")
 

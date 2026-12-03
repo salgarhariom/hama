@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -56,6 +59,7 @@ import androidx.media3.common.Player
 import com.example.R
 import com.example.media.AndroidMediaStoreRepository
 import com.example.media.AudioItem
+import com.example.media.MediaFolder
 import com.example.media.MediaRepository
 import com.example.media.MusicFolderPrefsStore
 import com.example.media.SharedPrefsMusicFolderPrefsStore
@@ -103,6 +107,7 @@ fun SimpleMediaPlayerApp(
   developerSettingsStoreOverride: DeveloperSettingsStore? = null,
   logoPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
   musicFolderPrefsStoreOverride: MusicFolderPrefsStore? = null,
+  hasAllFilesAccessOverride: Boolean? = null,
 ) {
   val context = LocalContext.current
   val isInspectionMode = LocalInspectionMode.current
@@ -164,6 +169,7 @@ fun SimpleMediaPlayerApp(
         ?: AndroidMediaStoreRepository(
           contentResolver = context.applicationContext.contentResolver,
           unknownArtistLabel = unknownArtistLabel,
+          context = context.applicationContext,
         )
     }
 
@@ -182,6 +188,13 @@ fun SimpleMediaPlayerApp(
         )
     }
 
+  var systemAllFilesAccess by remember {
+    mutableStateOf(
+      if (isInspectionMode) false else MediaPermissionHelper.hasAllFilesAccess(context)
+    )
+  }
+  val hasAllFilesAccess = hasAllFilesAccessOverride ?: systemAllFilesAccess
+
   val libraryViewModel: MediaLibraryViewModel =
     viewModel(
       factory =
@@ -189,6 +202,7 @@ fun SimpleMediaPlayerApp(
           repository = repository,
           folderPrefsStore = musicFolderPrefsStore,
           rootFolderLabel = rootMusicFolderLabel,
+          initialShowHiddenFolders = developerSettingsState.showHiddenFolders,
         )
     )
   val uiState by libraryViewModel.uiState.collectAsStateWithLifecycle()
@@ -236,6 +250,12 @@ fun SimpleMediaPlayerApp(
   LaunchedEffect(permissionStatus) {
     if (!isInspectionMode) {
       libraryViewModel.syncPermissionsAndPrefetch(permissionStatus)
+    }
+  }
+
+  LaunchedEffect(developerSettingsState.showHiddenFolders) {
+    if (!isInspectionMode) {
+      libraryViewModel.setShowHiddenFolders(developerSettingsState.showHiddenFolders)
     }
   }
 
@@ -304,6 +324,20 @@ fun SimpleMediaPlayerApp(
   if (!isInspectionMode) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
       systemPermissionStatus = MediaPermissionHelper.checkStatus(context)
+      val previousAllFilesAccess = systemAllFilesAccess
+      val updatedAllFilesAccess = MediaPermissionHelper.hasAllFilesAccess(context)
+      systemAllFilesAccess = updatedAllFilesAccess
+      if (!previousAllFilesAccess &&
+        updatedAllFilesAccess &&
+        developerSettingsState.showHiddenFolders
+      ) {
+        if (uiState.hasLoadedVideos) {
+          libraryViewModel.refreshVideos()
+        }
+        if (uiState.hasLoadedMusic) {
+          libraryViewModel.refreshMusic()
+        }
+      }
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
@@ -375,6 +409,18 @@ fun SimpleMediaPlayerApp(
         developerSettingsState =
           developerSettingsStore?.selectLauncherPreset(preset)
             ?: developerSettingsState.copy(launcherPreset = preset)
+      },
+      onToggleShowHiddenFolders = { enabled ->
+        developerSettingsState =
+          developerSettingsStore?.setShowHiddenFolders(enabled)
+            ?: developerSettingsState.copy(showHiddenFolders = enabled)
+      },
+      showAllFilesAccessOption = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+      hasAllFilesAccess = hasAllFilesAccess,
+      onRequestAllFilesAccess = {
+        if (!isInspectionMode) {
+          MediaPermissionHelper.openAllFilesAccessSettings(context)
+        }
       },
       onResetDefaults = {
         logoErrorMessage = null
@@ -459,10 +505,15 @@ fun SimpleMediaPlayerApp(
         }
       },
       onVideoClick = { video ->
-        val videos = uiState.videos
-        val playlist = videos.map { it.toPlayableItem() }
+        val folderVideos =
+          if (uiState.selectedVideoFolder != null) {
+            uiState.videosInSelectedFolder
+          } else {
+            uiState.videos
+          }
+        val playlist = folderVideos.map { it.toPlayableItem() }
         if (playlist.isNotEmpty()) {
-          val fallbackIdx = videos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+          val fallbackIdx = folderVideos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
           val startIndex =
             findPlayableStartIndex(
               playlist = playlist,
@@ -473,10 +524,15 @@ fun SimpleMediaPlayerApp(
         }
       },
       onTrackClick = { track ->
-        val music = uiState.music
-        val playlist = music.map { it.toPlayableItem() }
+        val folderTracks =
+          if (uiState.selectedMusicFolder != null) {
+            uiState.tracksInSelectedMusicFolder
+          } else {
+            uiState.music
+          }
+        val playlist = folderTracks.map { it.toPlayableItem() }
         if (playlist.isNotEmpty()) {
-          val fallbackIdx = music.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+          val fallbackIdx = folderTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
           val startIndex =
             findPlayableStartIndex(
               playlist = playlist,
@@ -486,6 +542,10 @@ fun SimpleMediaPlayerApp(
           activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
         }
       },
+      onOpenVideoFolder = { folder -> libraryViewModel.openVideoFolder(folder.id) },
+      onCloseVideoFolder = { libraryViewModel.closeVideoFolder() },
+      onOpenMusicFolder = { folder -> libraryViewModel.openMusicFolder(folder.id) },
+      onCloseMusicFolder = { libraryViewModel.closeMusicFolder() },
       onOpenMusicFolders = { showMusicFoldersSheet = true },
       onClearMusicFolderFilter = { libraryViewModel.clearMusicFolderSelection() },
       modifier = modifier,
@@ -529,9 +589,40 @@ fun SimpleMediaPlayerContent(
   appTitle: String? = null,
   appLogoBitmap: ImageBitmap? = null,
   onOpenDeveloperSettings: () -> Unit = {},
+  onOpenVideoFolder: (MediaFolder) -> Unit = {},
+  onCloseVideoFolder: () -> Unit = {},
+  onOpenMusicFolder: (MediaFolder) -> Unit = {},
+  onCloseMusicFolder: () -> Unit = {},
   onOpenMusicFolders: () -> Unit = {},
   onClearMusicFolderFilter: () -> Unit = {},
 ) {
+  val selectedVideoFolder = uiState.selectedVideoFolder
+  val selectedMusicFolder = uiState.selectedMusicFolder
+  val activeVideoFolder =
+    if (selectedTab == MediaTab.VIDEOS && permissionStatus.hasVideoPermission) {
+      selectedVideoFolder
+    } else {
+      null
+    }
+  val activeMusicFolder =
+    if (selectedTab == MediaTab.MUSIC && permissionStatus.hasAudioPermission) {
+      selectedMusicFolder
+    } else {
+      null
+    }
+  val activeFolder = activeVideoFolder ?: activeMusicFolder
+  val onCloseActiveFolder: () -> Unit = {
+    if (activeVideoFolder != null) {
+      onCloseVideoFolder()
+    } else if (activeMusicFolder != null) {
+      onCloseMusicFolder()
+    }
+  }
+
+  BackHandler(enabled = activeFolder != null) {
+    onCloseActiveFolder()
+  }
+
   val canRefreshCurrentTab =
     when (selectedTab) {
       MediaTab.VIDEOS -> permissionStatus.hasVideoPermission
@@ -545,25 +636,44 @@ fun SimpleMediaPlayerContent(
     containerColor = MaterialTheme.colorScheme.background,
     topBar = {
       CenterAlignedTopAppBar(
-        title = {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            if (appLogoBitmap != null) {
-              Image(
-                bitmap = appLogoBitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)),
+        navigationIcon = {
+          if (activeFolder != null) {
+            IconButton(onClick = onCloseActiveFolder) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = stringResource(R.string.action_back),
               )
             }
+          }
+        },
+        title = {
+          if (activeFolder != null) {
             Text(
-              text = resolvedTitle,
+              text = activeFolder.name,
               style = MaterialTheme.typography.titleLarge,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
+          } else {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              if (appLogoBitmap != null) {
+                Image(
+                  bitmap = appLogoBitmap,
+                  contentDescription = null,
+                  contentScale = ContentScale.Crop,
+                  modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)),
+                )
+              }
+              Text(
+                text = resolvedTitle,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
         },
         actions = {
@@ -666,24 +776,30 @@ fun SimpleMediaPlayerContent(
           MediaTab.VIDEOS ->
             VideosGalleryScreen(
               videos = uiState.videos,
+              videoFolders = uiState.videoFolders,
+              selectedFolder = selectedVideoFolder,
               isLoading = uiState.isLoadingVideos,
               isRefreshing = uiState.isRefreshingVideos,
               errorMessage = uiState.videosError,
               isPartialVideoAccess = permissionStatus.isPartialVideoOnly,
               onRefresh = onRefreshVideos,
               onManageSelectedMedia = onRequestPermissions,
+              onFolderClick = onOpenVideoFolder,
               onVideoClick = onVideoClick,
             )
 
           MediaTab.MUSIC ->
             MusicListScreen(
               tracks = uiState.music,
+              audioFolders = uiState.audioFolders,
+              selectedFolder = selectedMusicFolder,
               isLoading = uiState.isLoadingMusic,
               isRefreshing = uiState.isRefreshingMusic,
               errorMessage = uiState.musicError,
               selectedFoldersCount = uiState.selectedMusicFolders.size,
               hasAnyAudioOnDevice = uiState.allMusic.isNotEmpty(),
               onRefresh = onRefreshMusic,
+              onFolderClick = onOpenMusicFolder,
               onTrackClick = onTrackClick,
               onOpenFolderFilter = onOpenMusicFolders,
               onClearFolderFilter = onClearMusicFolderFilter,

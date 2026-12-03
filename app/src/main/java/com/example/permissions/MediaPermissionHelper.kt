@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -115,6 +116,44 @@ object MediaPermissionHelper {
         Uri.fromParts("package", context.packageName, null),
       ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
     context.startActivity(intent)
+  }
+
+  fun hasAllFilesAccess(
+    context: Context,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+  ): Boolean {
+    return if (sdkInt >= Build.VERSION_CODES.R && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    } else if (sdkInt >= Build.VERSION_CODES.R) {
+      false
+    } else {
+      ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+        PackageManager.PERMISSION_GRANTED
+    }
+  }
+
+  fun openAllFilesAccessSettings(
+    context: Context,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+  ) {
+    if (sdkInt < Build.VERSION_CODES.R) {
+      openAppSettings(context)
+      return
+    }
+    val packageSpecificIntent =
+      Intent(
+        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+        Uri.fromParts("package", context.packageName, null),
+      ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+    try {
+      context.startActivity(packageSpecificIntent)
+    } catch (_: Exception) {
+      val fallbackIntent =
+        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      runCatching { context.startActivity(fallbackIntent) }
+    }
   }
 }
 

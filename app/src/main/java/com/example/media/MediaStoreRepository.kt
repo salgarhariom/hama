@@ -2,8 +2,12 @@ package com.example.media
 
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.content.Context
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
+import com.example.permissions.MediaPermissionHelper
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -11,18 +15,38 @@ interface MediaRepository {
   suspend fun queryVideos(): List<VideoItem>
 
   suspend fun queryMusic(): List<AudioItem>
+
+  suspend fun queryVideos(includeHiddenFolders: Boolean): List<VideoItem> =
+    HiddenFolderUtils.filterVisibleVideos(queryVideos(), showHiddenFolders = includeHiddenFolders)
+
+  suspend fun queryMusic(includeHiddenFolders: Boolean): List<AudioItem> =
+    HiddenFolderUtils.filterVisibleAudio(queryMusic(), showHiddenFolders = includeHiddenFolders)
 }
 
 class AndroidMediaStoreRepository(
   private val contentResolver: ContentResolver,
   private val unknownArtistLabel: String = "Unknown artist",
+  private val context: Context? = null,
+  private val storageRootProvider: () -> File = { Environment.getExternalStorageDirectory() },
+  private val canScanHiddenStorage: () -> Boolean = {
+    if (context != null) {
+      MediaPermissionHelper.hasAllFilesAccess(context)
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    } else {
+      false
+    }
+  },
 ) : MediaRepository {
 
-  override suspend fun queryVideos(): List<VideoItem> =
+  override suspend fun queryVideos(): List<VideoItem> = queryVideos(includeHiddenFolders = false)
+
+  override suspend fun queryVideos(includeHiddenFolders: Boolean): List<VideoItem> =
     withContext(Dispatchers.IO) {
       val items = mutableListOf<VideoItem>()
-      val projection =
-        arrayOf(
+      @Suppress("DEPRECATION") val legacyDataColumn = MediaStore.Video.Media.DATA
+      val projectionList =
+        mutableListOf(
           MediaStore.Video.Media._ID,
           MediaStore.Video.Media.DISPLAY_NAME,
           MediaStore.Video.Media.TITLE,
@@ -30,7 +54,14 @@ class AndroidMediaStoreRepository(
           MediaStore.Video.Media.SIZE,
           MediaStore.Video.Media.DATE_MODIFIED,
           MediaStore.Video.Media.MIME_TYPE,
+          MediaStore.Video.Media.BUCKET_ID,
+          MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+          legacyDataColumn,
         )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        projectionList.add(MediaStore.Video.Media.RELATIVE_PATH)
+      }
+      val projection = projectionList.toTypedArray()
       val sortOrder = "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
 
       contentResolver.query(
@@ -48,6 +79,16 @@ class AndroidMediaStoreRepository(
           val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
           val dateModifiedCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
           val mimeTypeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
+          val bucketIdCol = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
+          val bucketDisplayNameCol =
+            cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+          val legacyDataCol = cursor.getColumnIndex(legacyDataColumn)
+          val relativePathCol =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+            } else {
+              -1
+            }
 
           while (cursor.moveToNext()) {
             val id = cursor.getLong(idCol)
@@ -64,6 +105,19 @@ class AndroidMediaStoreRepository(
             val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
             val dateModified = if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L
             val mimeType = if (mimeTypeCol >= 0) cursor.getString(mimeTypeCol).orEmpty() else ""
+            val bucketId = if (bucketIdCol >= 0) cursor.getString(bucketIdCol).orEmpty() else ""
+            val bucketDisplayName =
+              if (bucketDisplayNameCol >= 0) cursor.getString(bucketDisplayNameCol).orEmpty()
+              else ""
+            val relativePath =
+              if (relativePathCol >= 0) cursor.getString(relativePathCol) else null
+            val legacyDataPath =
+              if (legacyDataCol >= 0) cursor.getString(legacyDataCol) else null
+            val folderPath =
+              MusicFolderUtils.extractFolderPath(
+                relativePath = relativePath,
+                legacyDataPath = legacyDataPath,
+              )
 
             items.add(
               VideoItem(
@@ -75,15 +129,35 @@ class AndroidMediaStoreRepository(
                 sizeBytes = sizeBytes.coerceAtLeast(0L),
                 dateModifiedSeconds = dateModified,
                 mimeType = mimeType,
+                bucketId = bucketId,
+                bucketDisplayName = bucketDisplayName,
+                folderPath = folderPath,
+                fileName = displayName.orEmpty(),
               )
             )
           }
         }
 
-      items
+      val visibleMediaStore = HiddenFolderUtils.filterVisibleVideos(items, includeHiddenFolders)
+      if (!includeHiddenFolders || !canScanHiddenStorage()) {
+        return@withContext visibleMediaStore
+      }
+
+      val hiddenFromFs =
+        HiddenFolderUtils.scanHiddenVideos(
+          rootDir = storageRootProvider(),
+          existingVideos = visibleMediaStore,
+        )
+      if (hiddenFromFs.isEmpty()) {
+        visibleMediaStore
+      } else {
+        visibleMediaStore + hiddenFromFs
+      }
     }
 
-  override suspend fun queryMusic(): List<AudioItem> =
+  override suspend fun queryMusic(): List<AudioItem> = queryMusic(includeHiddenFolders = false)
+
+  override suspend fun queryMusic(includeHiddenFolders: Boolean): List<AudioItem> =
     withContext(Dispatchers.IO) {
       val items = mutableListOf<AudioItem>()
       @Suppress("DEPRECATION") val legacyDataColumn = MediaStore.Audio.Media.DATA
@@ -102,6 +176,8 @@ class AndroidMediaStoreRepository(
         )
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         projectionList.add(MediaStore.Audio.Media.RELATIVE_PATH)
+        projectionList.add(MediaStore.Audio.Media.BUCKET_ID)
+        projectionList.add(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
       }
       val projection = projectionList.toTypedArray()
       val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
@@ -127,6 +203,18 @@ class AndroidMediaStoreRepository(
           val relativePathCol =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
               cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+            } else {
+              -1
+            }
+          val bucketIdCol =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_ID)
+            } else {
+              -1
+            }
+          val bucketDisplayNameCol =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
             } else {
               -1
             }
@@ -174,6 +262,10 @@ class AndroidMediaStoreRepository(
                 relativePath = relativePath,
                 legacyDataPath = legacyDataPath,
               )
+            val bucketId = if (bucketIdCol >= 0) cursor.getString(bucketIdCol).orEmpty() else ""
+            val bucketDisplayName =
+              if (bucketDisplayNameCol >= 0) cursor.getString(bucketDisplayNameCol).orEmpty()
+              else ""
 
             val durationMs = if (durationCol >= 0) cursor.getLong(durationCol) else 0L
             val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
@@ -191,12 +283,30 @@ class AndroidMediaStoreRepository(
                 sizeBytes = sizeBytes.coerceAtLeast(0L),
                 dateModifiedSeconds = dateModified,
                 mimeType = mimeType,
+                bucketId = bucketId,
+                bucketDisplayName = bucketDisplayName,
                 folderPath = folderPath,
+                fileName = displayName.orEmpty(),
               )
             )
           }
         }
 
-      items
+      val visibleMediaStore = HiddenFolderUtils.filterVisibleAudio(items, includeHiddenFolders)
+      if (!includeHiddenFolders || !canScanHiddenStorage()) {
+        return@withContext visibleMediaStore
+      }
+
+      val hiddenFromFs =
+        HiddenFolderUtils.scanHiddenAudio(
+          rootDir = storageRootProvider(),
+          existingTracks = visibleMediaStore,
+          unknownArtistLabel = unknownArtistLabel,
+        )
+      if (hiddenFromFs.isEmpty()) {
+        visibleMediaStore
+      } else {
+        visibleMediaStore + hiddenFromFs
+      }
     }
 }

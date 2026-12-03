@@ -2,6 +2,8 @@ package com.example.media
 
 import android.content.ContentResolver
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
@@ -10,10 +12,11 @@ import android.util.LruCache
 import android.util.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import java.io.File
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.resume
 
 object VideoThumbnailLoader {
 
@@ -32,7 +35,9 @@ object VideoThumbnailLoader {
     return withContext(Dispatchers.IO) {
       val bitmap: Bitmap? =
         try {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          if (contentUri.scheme == ContentResolver.SCHEME_FILE) {
+            loadFileThumbnail(contentUri.path)
+          } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             loadModernThumbnail(contentResolver, contentUri)
           } else {
             @Suppress("DEPRECATION")
@@ -50,6 +55,26 @@ object VideoThumbnailLoader {
       bitmap?.asImageBitmap()?.also { imageBitmap ->
         thumbnailCache.put(videoId, imageBitmap)
       }
+    }
+  }
+
+  private fun loadFileThumbnail(path: String?): Bitmap? {
+    if (path.isNullOrBlank()) return null
+    val file = File(path)
+    if (!file.exists()) return null
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      return runCatching {
+        ThumbnailUtils.createVideoThumbnail(file, Size(480, 270), null)
+      }.getOrNull()
+    }
+    val retriever = MediaMetadataRetriever()
+    return try {
+      retriever.setDataSource(file.absolutePath)
+      retriever.frameAtTime
+    } catch (_: Exception) {
+      null
+    } finally {
+      runCatching { retriever.release() }
     }
   }
 

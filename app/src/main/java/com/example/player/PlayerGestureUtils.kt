@@ -7,6 +7,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.R
 import com.example.media.MediaFormatting
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class TapZone {
@@ -24,6 +25,11 @@ enum class GestureDragMode {
   HORIZONTAL_SEEK,
   LEFT_BRIGHTNESS,
   RIGHT_VOLUME,
+}
+
+enum class AudioSwipeDirection {
+  NEXT,
+  PREVIOUS,
 }
 
 @OptIn(UnstableApi::class)
@@ -146,5 +152,70 @@ object PlayerGestureUtils {
     val effectiveHeight = (dragAreaHeightPx * 0.65f).coerceAtLeast(120f)
     val deltaSteps = (-dragDeltaY / effectiveHeight) * safeMax
     return (currentAccumulator + deltaSteps).coerceIn(0f, safeMax)
+  }
+
+  fun resolveVolumeStepIfChanged(
+    accumulator: Float,
+    maxVolume: Int,
+    lastAppliedStep: Int,
+  ): Int? {
+    val safeMax = maxVolume.coerceAtLeast(1)
+    val targetStep = accumulator.roundToInt().coerceIn(0, safeMax)
+    return if (targetStep != lastAppliedStep) targetStep else null
+  }
+
+  fun resolveEffectiveBrightness(
+    windowBrightness: Float,
+    systemBrightness: Int,
+  ): Float {
+    if (windowBrightness >= 0f) {
+      return windowBrightness.coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+    }
+    return (systemBrightness.coerceIn(0, 255) / 255f).coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+  }
+
+  fun calculateAudioCardTranslationX(
+    totalDragX: Float,
+    canGoNext: Boolean,
+    canGoPrevious: Boolean,
+    maxTranslationPx: Float,
+  ): Float {
+    val safeMax = maxTranslationPx.coerceAtLeast(1f)
+    val factor =
+      when {
+        totalDragX < 0f -> if (canGoNext) 0.55f else 0.18f
+        totalDragX > 0f -> if (canGoPrevious) 0.55f else 0.18f
+        else -> 0f
+      }
+    val edgeMax =
+      when {
+        totalDragX < 0f && !canGoNext -> safeMax * 0.25f
+        totalDragX > 0f && !canGoPrevious -> safeMax * 0.25f
+        else -> safeMax
+      }
+    return (totalDragX * factor).coerceIn(-edgeMax, edgeMax)
+  }
+
+  fun resolveAudioTrackSwipe(
+    totalDragX: Float,
+    velocityX: Float,
+    distanceThresholdPx: Float,
+    velocityThresholdPxPerSec: Float,
+    canGoNext: Boolean,
+    canGoPrevious: Boolean,
+  ): AudioSwipeDirection? {
+    val safeDist = distanceThresholdPx.coerceAtLeast(1f)
+    val safeVel = velocityThresholdPxPerSec.coerceAtLeast(1f)
+    val swipeLeftTriggered =
+      totalDragX <= -safeDist || (velocityX <= -safeVel && totalDragX < 0f)
+    if (swipeLeftTriggered && canGoNext) {
+      return AudioSwipeDirection.NEXT
+    }
+    val swipeRightTriggered =
+      totalDragX >= safeDist || (velocityX >= safeVel && totalDragX > 0f)
+    if (swipeRightTriggered && canGoPrevious) {
+      return AudioSwipeDirection.PREVIOUS
+    }
+    return null
   }
 }

@@ -5,6 +5,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import com.example.media.AudioItem
 import com.example.media.VideoItem
+import com.example.player.AudioSwipeDirection
 import com.example.player.PlayableItem
 import com.example.player.PlaybackService
 import com.example.player.PlayerGestureUtils
@@ -355,5 +356,141 @@ class PlaybackModelsTest {
         .build()
     val resolved = resolveMediaItemForPlayback(ipcStripped)
     assertEquals("Neon Waves", resolved.mediaMetadata.artist?.toString())
+  }
+
+  @Test
+  fun `PlayerGestureUtils deduplicates volume steps and normalizes brightness`() {
+    // Sub-step float changes within the same rounded integer return null (zero IPC calls)
+    assertNull(PlayerGestureUtils.resolveVolumeStepIfChanged(5.2f, maxVolume = 15, lastAppliedStep = 5))
+    assertNull(PlayerGestureUtils.resolveVolumeStepIfChanged(5.49f, maxVolume = 15, lastAppliedStep = 5))
+
+    // Crossing >= 5.5 rounds to step 6 and returns 6
+    assertEquals(6, PlayerGestureUtils.resolveVolumeStepIfChanged(5.55f, maxVolume = 15, lastAppliedStep = 5))
+    assertEquals(0, PlayerGestureUtils.resolveVolumeStepIfChanged(-1.0f, maxVolume = 15, lastAppliedStep = 1))
+    assertEquals(15, PlayerGestureUtils.resolveVolumeStepIfChanged(18.0f, maxVolume = 15, lastAppliedStep = 14))
+
+    // Brightness falls back to normalized system brightness when window brightness < 0f
+    assertEquals(
+      0.50f,
+      PlayerGestureUtils.resolveEffectiveBrightness(windowBrightness = -1f, systemBrightness = 128),
+      0.01f,
+    )
+    assertEquals(
+      PlayerGestureUtils.MIN_BRIGHTNESS,
+      PlayerGestureUtils.resolveEffectiveBrightness(windowBrightness = -1f, systemBrightness = 0),
+      0.001f,
+    )
+    assertEquals(
+      0.78f,
+      PlayerGestureUtils.resolveEffectiveBrightness(windowBrightness = 0.78f, systemBrightness = 50),
+      0.001f,
+    )
+  }
+
+  @Test
+  fun `PlayerGestureUtils resolves horizontal audio swipe thresholds flings and card translation`() {
+    val threshold = 144f
+    val flingVel = 800f
+
+    // Distance threshold left -> NEXT, right -> PREVIOUS
+    assertEquals(
+      AudioSwipeDirection.NEXT,
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = -160f,
+        velocityX = -100f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = true,
+        canGoPrevious = true,
+      ),
+    )
+    assertEquals(
+      AudioSwipeDirection.PREVIOUS,
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = 160f,
+        velocityX = 100f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = true,
+        canGoPrevious = true,
+      ),
+    )
+
+    // Short drag with fast fling velocity triggers skip
+    assertEquals(
+      AudioSwipeDirection.NEXT,
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = -45f,
+        velocityX = -1100f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = true,
+        canGoPrevious = false,
+      ),
+    )
+    assertEquals(
+      AudioSwipeDirection.PREVIOUS,
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = 45f,
+        velocityX = 1100f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = false,
+        canGoPrevious = true,
+      ),
+    )
+
+    // Below threshold without fling -> snap back (null)
+    assertNull(
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = -60f,
+        velocityX = -200f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = true,
+        canGoPrevious = true,
+      ),
+    )
+
+    // Playlist boundaries block invalid direction even on large swipe
+    assertNull(
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = -300f,
+        velocityX = -1500f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = false,
+        canGoPrevious = true,
+      ),
+    )
+    assertNull(
+      PlayerGestureUtils.resolveAudioTrackSwipe(
+        totalDragX = 300f,
+        velocityX = 1500f,
+        distanceThresholdPx = threshold,
+        velocityThresholdPxPerSec = flingVel,
+        canGoNext = true,
+        canGoPrevious = false,
+      ),
+    )
+
+    // Card translation damps normally when skip is available and rubber-bands at edge
+    val normalTranslation =
+      PlayerGestureUtils.calculateAudioCardTranslationX(
+        totalDragX = -100f,
+        canGoNext = true,
+        canGoPrevious = true,
+        maxTranslationPx = 280f,
+      )
+    assertEquals(-55f, normalTranslation, 0.01f)
+
+    val boundaryTranslation =
+      PlayerGestureUtils.calculateAudioCardTranslationX(
+        totalDragX = 500f,
+        canGoNext = true,
+        canGoPrevious = false,
+        maxTranslationPx = 280f,
+      )
+    assertEquals(70f, boundaryTranslation, 0.01f)
   }
 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.net.Uri
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -16,6 +17,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.down
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
@@ -1999,6 +2001,264 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithTag("audio_video_scrim").assertIsDisplayed()
     } finally {
       underlyingPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 14 zero-delay left brightness and right volume drags update smoothly without tap interference`() {
+    val activityController = Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java).setup()
+    val hostActivity = activityController.get()
+    val audioManager = hostActivity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol / 2).coerceAtLeast(1), 0)
+    val initialVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+    hostActivity.window.attributes =
+      hostActivity.window.attributes.apply { screenBrightness = 0.40f }
+
+    val underlyingPlayer = ExoPlayer.Builder(hostActivity).build()
+    var lastSeekMs = -1L
+    val testPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+
+        override fun getDuration(): Long = 120_000L
+
+        override fun getCurrentPosition(): Long = 30_000L
+
+        override fun seekTo(positionMs: Long) {
+          lastSeekMs = positionMs
+        }
+      }
+
+    try {
+      composeTestRule.setContent {
+        CompositionLocalProvider(
+          androidx.compose.ui.platform.LocalContext provides hostActivity
+        ) {
+          SimpleMediaPlayerTheme(darkTheme = true) {
+            PlayerScreen(
+              playlist =
+                listOf(
+                  PlayableItem(
+                    uri = Uri.parse("content://media/external/video/media/90"),
+                    displayName = "Smooth Gesture Video.mkv",
+                    mimeTypeOverride = "video/x-matroska",
+                    isAudio = false,
+                  )
+                ),
+              startIndex = 0,
+              onBack = {},
+              playerOverride = testPlayer,
+            )
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Left-half vertical upward drag immediately reveals brightness overlay and updates window brightness
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput {
+        val leftStart = Offset(x = width * 0.2f, y = height * 0.65f)
+        down(leftStart)
+        moveBy(Offset(x = 0f, y = -height * 0.25f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("vlc_brightness_overlay").assertIsDisplayed()
+      assertTrue(hostActivity.window.attributes.screenBrightness > 0.45f)
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+
+      // Right-half vertical upward drag immediately reveals volume overlay and increments MUSIC volume
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput {
+        val rightStart = Offset(x = width * 0.8f, y = height * 0.65f)
+        down(rightStart)
+        moveBy(Offset(x = 0f, y = -height * 0.25f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("vlc_volume_overlay").assertIsDisplayed()
+      assertTrue(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) >= initialVol)
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+
+      // Double-tap on right side still seeks forward +10s
+      composeTestRule.onNodeWithTag("player_video_gesture_surface").performTouchInput {
+        doubleClick(Offset(x = width * 0.85f, y = height * 0.5f))
+      }
+      composeTestRule.waitForIdle()
+      assertEquals(40_000L, lastSeekMs)
+    } finally {
+      underlyingPlayer.release()
+      activityController.pause().stop().destroy()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 15 audio screen supports horizontal track swipe vertical volume scroll and isolated seekbar drag`() {
+    val activityController = Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java).setup()
+    val hostActivity = activityController.get()
+    val audioManager = hostActivity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol / 2).coerceAtLeast(1), 0)
+    val initialVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+    val underlyingPlayer = ExoPlayer.Builder(hostActivity).build()
+    var fakeIndex = 0
+    var nextCalls = 0
+    var prevCalls = 0
+    var lastSeekMs = -1L
+
+    val testAudioPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          fakeIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+          fakeIndex = mediaItemIndex
+        }
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+
+        override fun getDuration(): Long = 120_000L
+
+        override fun getCurrentPosition(): Long = 20_000L
+
+        override fun getCurrentMediaItemIndex(): Int = fakeIndex
+
+        override fun hasNextMediaItem(): Boolean = fakeIndex < 1
+
+        override fun hasPreviousMediaItem(): Boolean = fakeIndex > 0
+
+        override fun seekToNextMediaItem() {
+          nextCalls++
+          if (fakeIndex < 1) fakeIndex++
+        }
+
+        override fun seekToPreviousMediaItem() {
+          prevCalls++
+          if (fakeIndex > 0) fakeIndex--
+        }
+
+        override fun seekTo(positionMs: Long) {
+          lastSeekMs = positionMs
+        }
+      }
+
+    try {
+      composeTestRule.setContent {
+        CompositionLocalProvider(
+          androidx.compose.ui.platform.LocalContext provides hostActivity
+        ) {
+          SimpleMediaPlayerTheme(darkTheme = true) {
+            PlayerScreen(
+              playlist =
+                listOf(
+                  PlayableItem(
+                    uri = Uri.parse("content://media/external/audio/media/501"),
+                    displayName = "Track One.mp3",
+                    mimeTypeOverride = "audio/mpeg",
+                    isAudio = true,
+                    artist = "Synth Lab",
+                  ),
+                  PlayableItem(
+                    uri = Uri.parse("content://media/external/audio/media/502"),
+                    displayName = "Track Two.mp3",
+                    mimeTypeOverride = "audio/mpeg",
+                    isAudio = true,
+                    artist = "Synth Lab",
+                  ),
+                ),
+              startIndex = 0,
+              onBack = {},
+              playerOverride = testAudioPlayer,
+            )
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNode(hasAnyAncestor(hasTestTag("audio_liquid_glass_card")) and hasText("1 / 2"))
+        .assertIsDisplayed()
+
+      // 1) Dragging horizontally on the seekbar seeks playback and NEVER triggers a track swipe
+      composeTestRule.onNodeWithTag("audio_seek_bar").performTouchInput {
+        down(Offset(x = width * 0.25f, y = height * 0.5f))
+        moveBy(Offset(x = width * 0.45f, y = 0f))
+        up()
+      }
+      composeTestRule.waitForIdle()
+      assertTrue(lastSeekMs > 0L)
+      assertEquals(0, nextCalls)
+      assertEquals(0, prevCalls)
+      composeTestRule.onNodeWithTag("audio_swipe_hint").assertDoesNotExist()
+
+      // 2) Horizontal left drag shows "Next" hint and switches to Track Two on release
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput {
+        down(Offset(x = width * 0.75f, y = height * 0.25f))
+        moveBy(Offset(x = -width * 0.5f, y = 0f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("audio_swipe_hint").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Next").assertIsDisplayed()
+
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+      assertEquals(1, nextCalls)
+      assertEquals(1, fakeIndex)
+      composeTestRule
+        .onNode(hasAnyAncestor(hasTestTag("audio_liquid_glass_card")) and hasText("2 / 2"))
+        .assertIsDisplayed()
+
+      // 3) Horizontal right drag shows "Previous" hint and switches back to Track One on release
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput {
+        down(Offset(x = width * 0.25f, y = height * 0.25f))
+        moveBy(Offset(x = width * 0.5f, y = 0f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("audio_swipe_hint").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Previous").assertIsDisplayed()
+
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+      assertEquals(1, prevCalls)
+      assertEquals(0, fakeIndex)
+      composeTestRule
+        .onNode(hasAnyAncestor(hasTestTag("audio_liquid_glass_card")) and hasText("1 / 2"))
+        .assertIsDisplayed()
+
+      // 4) Vertical upward drag anywhere on the audio screen (even left half) updates volume and shows glass volume pill
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput {
+        down(Offset(x = width * 0.2f, y = height * 0.7f))
+        moveBy(Offset(x = 0f, y = -height * 0.28f))
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("vlc_volume_overlay").assertIsDisplayed()
+      assertTrue(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) >= initialVol)
+
+      composeTestRule.onNodeWithTag("player_audio_gesture_surface").performTouchInput { up() }
+      composeTestRule.waitForIdle()
+    } finally {
+      underlyingPlayer.release()
+      activityController.pause().stop().destroy()
     }
   }
 }

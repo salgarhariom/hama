@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import android.Manifest
 import android.content.ComponentName
 import android.content.Context
@@ -17,30 +18,31 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -84,12 +86,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,13 +101,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -135,6 +143,7 @@ import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.media.MediaFormatting
 import com.example.permissions.findActivity
+import com.example.player.AudioSwipeDirection
 import com.example.player.GestureDragMode
 import com.example.player.PlayableItem
 import com.example.player.PlaybackService
@@ -148,7 +157,10 @@ import com.example.player.inferFormatLabel
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val VlcAccentOrange = Color(0xFFFF7A18)
 
@@ -157,6 +169,36 @@ private enum class SeekFeedbackType {
   PLAY,
   PAUSE,
   FORWARD_10,
+}
+
+private enum class GestureOverlayType {
+  NONE,
+  BRIGHTNESS,
+  VOLUME,
+  HORIZONTAL_SEEK,
+}
+
+@Stable
+private class VideoGestureOverlayState {
+  var gestureOverlayType by mutableStateOf(GestureOverlayType.NONE)
+  var isDragging by mutableStateOf(false)
+  var activeBrightness by mutableFloatStateOf(0.5f)
+  var activeVolume by mutableFloatStateOf(0.5f)
+  var horizontalSeekTargetMs by mutableLongStateOf(0L)
+  var horizontalSeekDeltaMs by mutableLongStateOf(0L)
+  var hideToken by mutableIntStateOf(0)
+}
+
+@Stable
+private class AudioGestureState {
+  var isHorizontalDragging by mutableStateOf(false)
+  var dragTranslationX by mutableFloatStateOf(0f)
+  val releaseAnimatable = Animatable(0f)
+  var swipeHintDirection by mutableStateOf<AudioSwipeDirection?>(null)
+  var isVolumeDragging by mutableStateOf(false)
+  var isVolumeVisible by mutableStateOf(false)
+  var activeVolume by mutableFloatStateOf(0.5f)
+  var volumeHideToken by mutableIntStateOf(0)
 }
 
 @OptIn(UnstableApi::class)
@@ -224,9 +266,8 @@ fun PlayerScreen(
   var durationMs by remember { mutableLongStateOf(0L) }
   var isSeeking by remember { mutableStateOf(false) }
   var seekingPositionMs by remember { mutableLongStateOf(0L) }
-  var isHorizontalSeeking by remember { mutableStateOf(false) }
-  var horizontalSeekTargetMs by remember { mutableLongStateOf(0L) }
-  var horizontalSeekDeltaMs by remember { mutableLongStateOf(0L) }
+  val gestureOverlayState = remember { VideoGestureOverlayState() }
+  val audioGestureState = remember { AudioGestureState() }
 
   val currentItem = playlist[currentIndex.coerceIn(0, playlist.lastIndex)]
 
@@ -250,15 +291,6 @@ fun PlayerScreen(
     remember(audioManager) {
       audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
     }
-  var volumeOverlayVisible by remember { mutableStateOf(false) }
-  var isVolumeDragging by remember { mutableStateOf(false) }
-  var volumeRatio by remember { mutableFloatStateOf(0.5f) }
-  var volumeHideToken by remember { mutableIntStateOf(0) }
-
-  var brightnessOverlayVisible by remember { mutableStateOf(false) }
-  var isBrightnessDragging by remember { mutableStateOf(false) }
-  var brightnessRatio by remember { mutableFloatStateOf(0.5f) }
-  var brightnessHideToken by remember { mutableIntStateOf(0) }
 
   val bumpControlsTimer: () -> Unit = {
     if (!isLocked) {
@@ -371,7 +403,10 @@ fun PlayerScreen(
             (activePlayer.playWhenReady &&
               state != Player.STATE_IDLE &&
               state != Player.STATE_ENDED)
-        if (!isSeeking && !isHorizontalSeeking) {
+        if (!isSeeking &&
+          !(gestureOverlayState.isDragging &&
+            gestureOverlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK)
+        ) {
           currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
         }
         bufferedPositionMs = activePlayer.bufferedPosition.coerceAtLeast(0L)
@@ -448,9 +483,12 @@ fun PlayerScreen(
       }
     }
 
-    LaunchedEffect(activePlayer, isPlaying, isSeeking, isHorizontalSeeking, currentIndex) {
+    LaunchedEffect(activePlayer, isPlaying, isSeeking, currentIndex) {
       while (true) {
-        if (!isSeeking && !isHorizontalSeeking) {
+        val isHorizontallyDragging =
+          gestureOverlayState.isDragging &&
+            gestureOverlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK
+        if (!isSeeking && !isHorizontallyDragging) {
           currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
         }
         bufferedPositionMs = activePlayer.bufferedPosition.coerceAtLeast(0L)
@@ -489,7 +527,6 @@ fun PlayerScreen(
     interactionToken,
     isLocked,
     isSeeking,
-    isHorizontalSeeking,
     currentItem.isAudio,
     isPlaying,
     hasPlaybackError,
@@ -498,12 +535,22 @@ fun PlayerScreen(
       !isLocked &&
       controlsVisible &&
       !isSeeking &&
-      !isHorizontalSeeking &&
       !hasPlaybackError &&
       isPlaying
     ) {
+      while (
+        gestureOverlayState.isDragging &&
+          gestureOverlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK
+      ) {
+        delay(250L)
+      }
       delay(3000L)
-      controlsVisible = false
+      if (
+        !(gestureOverlayState.isDragging &&
+          gestureOverlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK)
+      ) {
+        controlsVisible = false
+      }
     }
   }
 
@@ -520,22 +567,6 @@ fun PlayerScreen(
     if (seekFeedback != null) {
       delay(750L)
       seekFeedback = null
-    }
-  }
-
-  // Auto-hide vertical volume bar after drag completes.
-  LaunchedEffect(volumeHideToken, isVolumeDragging) {
-    if (volumeOverlayVisible && !isVolumeDragging) {
-      delay(900L)
-      volumeOverlayVisible = false
-    }
-  }
-
-  // Auto-hide vertical brightness bar after drag completes.
-  LaunchedEffect(brightnessHideToken, isBrightnessDragging) {
-    if (brightnessOverlayVisible && !isBrightnessDragging) {
-      delay(900L)
-      brightnessOverlayVisible = false
     }
   }
 
@@ -661,390 +692,181 @@ fun PlayerScreen(
       return@Box
     }
 
-    // Gesture surface for video playback (disabled when locked or audio mode)
+    // Zero-delay unified gesture surface for video playback (disabled when locked or audio mode)
     if (!currentItem.isAudio) {
-      var dragVolumeAccumulator by remember { mutableFloatStateOf(0f) }
-      var lastAppliedStreamVolume by remember { mutableIntStateOf(-1) }
-      var dragBrightness by remember { mutableFloatStateOf(0.5f) }
+      VideoGestureTouchSurface(
+        enabled = isVideoGestureLayerActive,
+        activePlayer = activePlayer,
+        durationMs = durationMs,
+        audioManager = audioManager,
+        maxStreamVolume = maxStreamVolume,
+        activity = activity,
+        overlayState = gestureOverlayState,
+        onSingleTap = {
+          val nextVisible = !controlsVisible
+          controlsVisible = nextVisible
+          if (nextVisible) {
+            interactionToken++
+          }
+        },
+        onDoubleTap = { zone, player ->
+          when (zone) {
+            TapZone.LEFT -> {
+              val target =
+                PlayerGestureUtils.calculateClampedSeekPosition(
+                  currentMs = player.currentPosition,
+                  deltaMs = -PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
+                  durationMs = player.duration,
+                )
+              player.seekTo(target)
+              currentPositionMs = target
+              showSeekFeedback(SeekFeedbackType.BACKWARD_10)
+            }
 
-      fun resolveCurrentBrightness(): Float {
-        val windowBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
-        if (windowBrightness >= 0f) {
-          return windowBrightness.coerceIn(
-            PlayerGestureUtils.MIN_BRIGHTNESS,
-            PlayerGestureUtils.MAX_BRIGHTNESS,
-          )
-        }
-        val sysBrightness =
-          runCatching {
-            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-          }.getOrDefault(128)
-        return (sysBrightness / 255f).coerceIn(
-          PlayerGestureUtils.MIN_BRIGHTNESS,
-          PlayerGestureUtils.MAX_BRIGHTNESS,
-        )
-      }
-
-      Box(
-        modifier =
-          Modifier.fillMaxSize()
-            .testTag("player_video_gesture_surface")
-            .then(
-              if (isVideoGestureLayerActive) {
-                Modifier.pointerInput(activePlayer, currentIndex, durationMs) {
-                  detectTapGestures(
-                    onTap = {
-                      val nextVisible = !controlsVisible
-                      controlsVisible = nextVisible
-                      if (nextVisible) {
-                        interactionToken++
-                      }
-                    },
-                    onDoubleTap = { offset ->
-                      val player = activePlayer ?: return@detectTapGestures
-                      val zone =
-                        PlayerGestureUtils.determineTapZone(
-                          offsetX = offset.x,
-                          containerWidth = size.width.toFloat(),
-                        )
-                      when (zone) {
-                        TapZone.LEFT -> {
-                          val target =
-                            PlayerGestureUtils.calculateClampedSeekPosition(
-                              currentMs = player.currentPosition,
-                              deltaMs = -PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
-                              durationMs = player.duration,
-                            )
-                          player.seekTo(target)
-                          currentPositionMs = target
-                          showSeekFeedback(SeekFeedbackType.BACKWARD_10)
-                        }
-
-                        TapZone.MIDDLE -> {
-                          if (player.isPlaying) {
-                            player.pause()
-                            showSeekFeedback(SeekFeedbackType.PAUSE)
-                          } else {
-                            player.play()
-                            showSeekFeedback(SeekFeedbackType.PLAY)
-                          }
-                        }
-
-                        TapZone.RIGHT -> {
-                          val target =
-                            PlayerGestureUtils.calculateClampedSeekPosition(
-                              currentMs = player.currentPosition,
-                              deltaMs = PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
-                              durationMs = player.duration,
-                            )
-                          player.seekTo(target)
-                          currentPositionMs = target
-                          showSeekFeedback(SeekFeedbackType.FORWARD_10)
-                        }
-                      }
-                      if (controlsVisible) {
-                        interactionToken++
-                      }
-                    },
-                  )
-                }.pointerInput(activePlayer, audioManager, maxStreamVolume, activity, durationMs) {
-                  awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val touchSlop = viewConfiguration.touchSlop
-                    var dragMode: GestureDragMode? = null
-                    var totalDragX = 0f
-                    var horizontalStartPosMs = 0L
-                    var dragDurationMs = 0L
-                    var seekCommitted = false
-
-                    try {
-                      while (true) {
-                        val event = awaitPointerEvent()
-                        val change =
-                          event.changes.firstOrNull { it.id == down.id }
-                            ?: event.changes.firstOrNull()
-                            ?: break
-
-                        if (!change.pressed) {
-                          when (dragMode) {
-                            GestureDragMode.HORIZONTAL_SEEK -> {
-                              val player = activePlayer
-                              if (player != null) {
-                                player.seekTo(horizontalSeekTargetMs)
-                                currentPositionMs = horizontalSeekTargetMs
-                                seekCommitted = true
-                              }
-                              isHorizontalSeeking = false
-                              if (controlsVisible) {
-                                interactionToken++
-                              }
-                            }
-
-                            GestureDragMode.LEFT_BRIGHTNESS -> {
-                              isBrightnessDragging = false
-                              brightnessHideToken++
-                            }
-
-                            GestureDragMode.RIGHT_VOLUME -> {
-                              isVolumeDragging = false
-                              volumeHideToken++
-                            }
-
-                            null -> Unit
-                          }
-                          break
-                        }
-
-                        if (dragMode == null) {
-                          val offsetFromDown = change.position - down.position
-                          val absDx = abs(offsetFromDown.x)
-                          val absDy = abs(offsetFromDown.y)
-                          if (absDx > touchSlop || absDy > touchSlop) {
-                            if (absDx > absDy) {
-                              val player = activePlayer
-                              if (player != null) {
-                                dragMode = GestureDragMode.HORIZONTAL_SEEK
-                                horizontalStartPosMs = player.currentPosition.coerceAtLeast(0L)
-                                dragDurationMs =
-                                  player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
-                                    ?: durationMs
-                                totalDragX = offsetFromDown.x
-                                val rawDelta =
-                                  PlayerGestureUtils.calculateHorizontalSeekDeltaMs(
-                                    totalDragX = totalDragX,
-                                    containerWidth = size.width.toFloat(),
-                                  )
-                                val target =
-                                  PlayerGestureUtils.calculateClampedSeekPosition(
-                                    currentMs = horizontalStartPosMs,
-                                    deltaMs = rawDelta,
-                                    durationMs = dragDurationMs,
-                                  )
-                                horizontalSeekTargetMs = target
-                                horizontalSeekDeltaMs = target - horizontalStartPosMs
-                                isHorizontalSeeking = true
-                                change.consume()
-                              }
-                            } else {
-                              val side =
-                                PlayerGestureUtils.determineVerticalDragSide(
-                                  startX = down.position.x,
-                                  containerWidth = size.width.toFloat(),
-                                )
-                              when (side) {
-                                VerticalDragSide.LEFT_BRIGHTNESS -> {
-                                  dragMode = GestureDragMode.LEFT_BRIGHTNESS
-                                  dragBrightness =
-                                    PlayerGestureUtils.calculateNextBrightness(
-                                      currentBrightness = resolveCurrentBrightness(),
-                                      dragDeltaY = offsetFromDown.y,
-                                      dragAreaHeightPx = size.height.toFloat(),
-                                    )
-                                  brightnessRatio = dragBrightness
-                                  activity?.window?.let { win ->
-                                    win.attributes =
-                                      win.attributes.apply { screenBrightness = dragBrightness }
-                                  }
-                                  isBrightnessDragging = true
-                                  brightnessOverlayVisible = true
-                                  change.consume()
-                                }
-
-                                VerticalDragSide.RIGHT_VOLUME -> {
-                                  if (audioManager != null) {
-                                    dragMode = GestureDragMode.RIGHT_VOLUME
-                                    val currentVol =
-                                      audioManager
-                                        .getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        .coerceIn(0, maxStreamVolume)
-                                    lastAppliedStreamVolume = currentVol
-                                    dragVolumeAccumulator =
-                                      PlayerGestureUtils.calculateNextVolumeAccumulator(
-                                        currentAccumulator = currentVol.toFloat(),
-                                        dragDeltaY = offsetFromDown.y,
-                                        dragAreaHeightPx = size.height.toFloat(),
-                                        maxVolume = maxStreamVolume,
-                                      )
-                                    volumeRatio =
-                                      (dragVolumeAccumulator / maxStreamVolume.toFloat())
-                                        .coerceIn(0f, 1f)
-                                    val targetVol =
-                                      dragVolumeAccumulator
-                                        .roundToInt()
-                                        .coerceIn(0, maxStreamVolume)
-                                    if (targetVol != lastAppliedStreamVolume) {
-                                      audioManager.setStreamVolume(
-                                        AudioManager.STREAM_MUSIC,
-                                        targetVol,
-                                        0,
-                                      )
-                                      lastAppliedStreamVolume = targetVol
-                                    }
-                                    isVolumeDragging = true
-                                    volumeOverlayVisible = true
-                                    change.consume()
-                                  }
-                                }
-
-                                null -> Unit
-                              }
-                            }
-                          }
-                        } else {
-                          val delta = change.positionChange()
-                          when (dragMode) {
-                            GestureDragMode.HORIZONTAL_SEEK -> {
-                              if (delta.x != 0f) {
-                                change.consume()
-                                totalDragX += delta.x
-                                val rawDelta =
-                                  PlayerGestureUtils.calculateHorizontalSeekDeltaMs(
-                                    totalDragX = totalDragX,
-                                    containerWidth = size.width.toFloat(),
-                                  )
-                                val target =
-                                  PlayerGestureUtils.calculateClampedSeekPosition(
-                                    currentMs = horizontalStartPosMs,
-                                    deltaMs = rawDelta,
-                                    durationMs = dragDurationMs,
-                                  )
-                                horizontalSeekTargetMs = target
-                                horizontalSeekDeltaMs = target - horizontalStartPosMs
-                              }
-                            }
-
-                            GestureDragMode.LEFT_BRIGHTNESS -> {
-                              if (delta.y != 0f) {
-                                change.consume()
-                                dragBrightness =
-                                  PlayerGestureUtils.calculateNextBrightness(
-                                    currentBrightness = dragBrightness,
-                                    dragDeltaY = delta.y,
-                                    dragAreaHeightPx = size.height.toFloat(),
-                                  )
-                                brightnessRatio = dragBrightness
-                                activity?.window?.let { win ->
-                                  win.attributes =
-                                    win.attributes.apply { screenBrightness = dragBrightness }
-                                }
-                              }
-                            }
-
-                            GestureDragMode.RIGHT_VOLUME -> {
-                              if (audioManager != null && delta.y != 0f) {
-                                change.consume()
-                                dragVolumeAccumulator =
-                                  PlayerGestureUtils.calculateNextVolumeAccumulator(
-                                    currentAccumulator = dragVolumeAccumulator,
-                                    dragDeltaY = delta.y,
-                                    dragAreaHeightPx = size.height.toFloat(),
-                                    maxVolume = maxStreamVolume,
-                                  )
-                                volumeRatio =
-                                  (dragVolumeAccumulator / maxStreamVolume.toFloat())
-                                    .coerceIn(0f, 1f)
-                                val targetVol =
-                                  dragVolumeAccumulator
-                                    .roundToInt()
-                                    .coerceIn(0, maxStreamVolume)
-                                if (targetVol != lastAppliedStreamVolume) {
-                                  audioManager.setStreamVolume(
-                                    AudioManager.STREAM_MUSIC,
-                                    targetVol,
-                                    0,
-                                  )
-                                  lastAppliedStreamVolume = targetVol
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    } finally {
-                      when (dragMode) {
-                        GestureDragMode.HORIZONTAL_SEEK -> {
-                          if (!seekCommitted && isHorizontalSeeking) {
-                            isHorizontalSeeking = false
-                          }
-                        }
-
-                        GestureDragMode.LEFT_BRIGHTNESS -> {
-                          if (isBrightnessDragging) {
-                            isBrightnessDragging = false
-                            brightnessHideToken++
-                          }
-                        }
-
-                        GestureDragMode.RIGHT_VOLUME -> {
-                          if (isVolumeDragging) {
-                            isVolumeDragging = false
-                            volumeHideToken++
-                          }
-                        }
-
-                        null -> Unit
-                      }
-                    }
-                  }
-                }
+            TapZone.MIDDLE -> {
+              if (player.isPlaying) {
+                player.pause()
+                showSeekFeedback(SeekFeedbackType.PAUSE)
               } else {
-                Modifier
+                player.play()
+                showSeekFeedback(SeekFeedbackType.PLAY)
               }
-            )
+            }
+
+            TapZone.RIGHT -> {
+              val target =
+                PlayerGestureUtils.calculateClampedSeekPosition(
+                  currentMs = player.currentPosition,
+                  deltaMs = PlayerGestureUtils.DOUBLE_TAP_SEEK_MS,
+                  durationMs = player.duration,
+                )
+              player.seekTo(target)
+              currentPositionMs = target
+              showSeekFeedback(SeekFeedbackType.FORWARD_10)
+            }
+          }
+          if (controlsVisible) {
+            interactionToken++
+          }
+        },
+        onSeekCommitted = { targetMs ->
+          currentPositionMs = targetMs
+          if (controlsVisible) {
+            interactionToken++
+          }
+        },
+        onHorizontalDragEnded = {
+          if (controlsVisible) {
+            interactionToken++
+          }
+        },
+        modifier = Modifier.fillMaxSize().testTag("player_video_gesture_surface"),
       )
     }
 
     if (currentItem.isAudio) {
-      AudioLiquidGlassCard(
-        displayName = currentItem.displayName,
-        subtitle =
-          formatAudioCardSubtitle(
-            artist = currentItem.artist,
-            formatLabel = inferFormatLabel(currentItem),
-          ),
-        trackPosition = currentIndex + 1,
-        totalTracks = playlist.size,
-        positionMs =
-          if (isSeeking) seekingPositionMs else currentPositionMs,
-        bufferedPositionMs = bufferedPositionMs,
-        durationMs = durationMs,
-        isPlaying = isPlaying,
-        canSkip = playlist.size > 1,
-        onSeekChanged = { newPosMs ->
-          isSeeking = true
-          seekingPositionMs = newPosMs
-        },
-        onSeekFinished = {
-          activePlayer?.seekTo(seekingPositionMs)
-          currentPositionMs = seekingPositionMs
-          isSeeking = false
-        },
-        onPreviousClick = {
-          val player = activePlayer ?: return@AudioLiquidGlassCard
-          if (player.hasPreviousMediaItem()) {
-            player.seekToPreviousMediaItem()
-          } else if (currentIndex > 0) {
-            player.seekTo(currentIndex - 1, 0L)
-          }
-        },
-        onPlayPauseClick = {
-          val player = activePlayer ?: return@AudioLiquidGlassCard
-          if (player.isPlaying) {
-            player.pause()
-          } else {
-            player.play()
-          }
-        },
-        onNextClick = {
-          val player = activePlayer ?: return@AudioLiquidGlassCard
+      val canGoNext = (activePlayer?.hasNextMediaItem() == true) || currentIndex < playlist.lastIndex
+      val canGoPrevious = (activePlayer?.hasPreviousMediaItem() == true) || currentIndex > 0
+
+      AudioGestureTouchSurface(
+        enabled = !hasPlaybackError,
+        audioManager = audioManager,
+        maxStreamVolume = maxStreamVolume,
+        canGoNext = canGoNext,
+        canGoPrevious = canGoPrevious,
+        gestureState = audioGestureState,
+        onSwipeNext = {
+          val player = activePlayer ?: return@AudioGestureTouchSurface
           if (player.hasNextMediaItem()) {
             player.seekToNextMediaItem()
           } else if (currentIndex < playlist.lastIndex) {
             player.seekTo(currentIndex + 1, 0L)
           }
+          val updatedIdx = player.currentMediaItemIndex
+          if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+            currentIndex = updatedIdx
+          }
         },
-        modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 12.dp),
-      )
+        onSwipePrevious = {
+          val player = activePlayer ?: return@AudioGestureTouchSurface
+          if (player.hasPreviousMediaItem()) {
+            player.seekToPreviousMediaItem()
+          } else if (currentIndex > 0) {
+            player.seekTo(currentIndex - 1, 0L)
+          }
+          val updatedIdx = player.currentMediaItemIndex
+          if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+            currentIndex = updatedIdx
+          }
+        },
+        modifier = Modifier.fillMaxSize().testTag("player_audio_gesture_surface"),
+      ) {
+        AudioLiquidGlassCard(
+          displayName = currentItem.displayName,
+          subtitle =
+            formatAudioCardSubtitle(
+              artist = currentItem.artist,
+              formatLabel = inferFormatLabel(currentItem),
+            ),
+          trackPosition = currentIndex + 1,
+          totalTracks = playlist.size,
+          positionMs =
+            if (isSeeking) seekingPositionMs else currentPositionMs,
+          bufferedPositionMs = bufferedPositionMs,
+          durationMs = durationMs,
+          isPlaying = isPlaying,
+          canSkip = playlist.size > 1,
+          cardTranslationXProvider = {
+            if (audioGestureState.isHorizontalDragging) {
+              audioGestureState.dragTranslationX
+            } else {
+              audioGestureState.releaseAnimatable.value
+            }
+          },
+          onSeekChanged = { newPosMs ->
+            isSeeking = true
+            seekingPositionMs = newPosMs
+          },
+          onSeekFinished = {
+            activePlayer?.seekTo(seekingPositionMs)
+            currentPositionMs = seekingPositionMs
+            isSeeking = false
+          },
+          onPreviousClick = {
+            val player = activePlayer ?: return@AudioLiquidGlassCard
+            if (player.hasPreviousMediaItem()) {
+              player.seekToPreviousMediaItem()
+            } else if (currentIndex > 0) {
+              player.seekTo(currentIndex - 1, 0L)
+            }
+            val updatedIdx = player.currentMediaItemIndex
+            if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+              currentIndex = updatedIdx
+            }
+          },
+          onPlayPauseClick = {
+            val player = activePlayer ?: return@AudioLiquidGlassCard
+            if (player.isPlaying) {
+              player.pause()
+            } else {
+              player.play()
+            }
+          },
+          onNextClick = {
+            val player = activePlayer ?: return@AudioLiquidGlassCard
+            if (player.hasNextMediaItem()) {
+              player.seekToNextMediaItem()
+            } else if (currentIndex < playlist.lastIndex) {
+              player.seekTo(currentIndex + 1, 0L)
+            }
+            val updatedIdx = player.currentMediaItemIndex
+            if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+              currentIndex = updatedIdx
+            }
+          },
+          modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 12.dp),
+        )
+      }
     }
 
     // Double-tap visual feedback badge (left / middle / right)
@@ -1063,37 +885,17 @@ fun PlayerScreen(
       )
     }
 
-    // Centered MX-style horizontal swipe-to-seek timestamp + delta pill
-    AnimatedVisibility(
-      visible = isHorizontalSeeking && !isLocked && !currentItem.isAudio,
-      enter = fadeIn(),
-      exit = fadeOut(),
-      modifier = Modifier.align(Alignment.Center),
-    ) {
-      MxHorizontalSeekOverlay(
-        targetPositionMs = horizontalSeekTargetMs,
-        deltaMs = horizontalSeekDeltaMs,
+    // Isolated drag overlays (brightness / volume / MX seek pill)
+    if (!currentItem.isAudio && !isLocked) {
+      VideoGestureOverlays(
+        overlayState = gestureOverlayState,
+        modifier = Modifier.fillMaxSize(),
       )
-    }
-
-    // Vertical VLC-style brightness bar + percentage overlay (left side)
-    AnimatedVisibility(
-      visible = brightnessOverlayVisible && !isLocked,
-      enter = fadeIn(),
-      exit = fadeOut(),
-      modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
-    ) {
-      VlcBrightnessOverlay(brightnessRatio = brightnessRatio)
-    }
-
-    // Vertical VLC-style volume bar + percentage overlay (right side)
-    AnimatedVisibility(
-      visible = volumeOverlayVisible && !isLocked,
-      enter = fadeIn(),
-      exit = fadeOut(),
-      modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
-    ) {
-      VlcVolumeOverlay(volumeRatio = volumeRatio)
+    } else if (currentItem.isAudio) {
+      AudioGestureOverlays(
+        gestureState = audioGestureState,
+        modifier = Modifier.fillMaxSize(),
+      )
     }
 
     // Brief status badge for Resize Mode or Orientation toggle
@@ -1143,12 +945,16 @@ fun PlayerScreen(
       modifier = Modifier.align(Alignment.BottomCenter),
     ) {
       VlcBottomControlsBar(
-        positionMs =
-          when {
-            isSeeking -> seekingPositionMs
-            isHorizontalSeeking -> horizontalSeekTargetMs
-            else -> currentPositionMs
-          },
+        positionMs = if (isSeeking) seekingPositionMs else currentPositionMs,
+        liveDragSeekMsProvider = {
+          if (!isSeeking &&
+            gestureOverlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK
+          ) {
+            gestureOverlayState.horizontalSeekTargetMs
+          } else {
+            null
+          }
+        },
         bufferedPositionMs = bufferedPositionMs,
         durationMs = durationMs,
         isPlaying = isPlaying,
@@ -1169,11 +975,8 @@ fun PlayerScreen(
         onLockClick = {
           isLocked = true
           controlsVisible = false
-          isHorizontalSeeking = false
-          isBrightnessDragging = false
-          isVolumeDragging = false
-          brightnessOverlayVisible = false
-          volumeOverlayVisible = false
+          gestureOverlayState.isDragging = false
+          gestureOverlayState.gestureOverlayType = GestureOverlayType.NONE
         },
         onPreviousClick = {
           val player = activePlayer ?: return@VlcBottomControlsBar
@@ -1289,10 +1092,13 @@ private fun VlcBottomControlsBar(
   onResizeModeClick: () -> Unit,
   onRotateClick: () -> Unit,
   modifier: Modifier = Modifier,
+  liveDragSeekMsProvider: () -> Long? = { null },
 ) {
   val safeDurationMs = durationMs.coerceAtLeast(0L)
+  val livePositionMs = liveDragSeekMsProvider() ?: positionMs
   val clampedPosMs =
-    if (safeDurationMs > 0L) positionMs.coerceIn(0L, safeDurationMs) else positionMs.coerceAtLeast(0L)
+    if (safeDurationMs > 0L) livePositionMs.coerceIn(0L, safeDurationMs)
+    else livePositionMs.coerceAtLeast(0L)
   var showRemainingTime by rememberSaveable { mutableStateOf(true) }
 
   Column(
@@ -1487,39 +1293,45 @@ private fun SlimPlayerSeekBar(
         .then(
           if (enabled && safeDurationMs > 0L) {
             Modifier.pointerInput(safeDurationMs) {
-              detectTapGestures(
-                onTap = { tapOffset ->
-                  val width = size.width.toFloat().coerceAtLeast(1f)
-                  val fraction = (tapOffset.x / width).coerceIn(0f, 1f)
-                  onSeekChanged(fractionToPositionMs(fraction))
-                  onSeekFinished()
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                down.consume()
+                val width = size.width.toFloat().coerceAtLeast(1f)
+                isDragging = true
+                val startFraction = (down.position.x / width).coerceIn(0f, 1f)
+                dragFraction = startFraction
+                onSeekChanged(fractionToPositionMs(startFraction))
+
+                try {
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change =
+                      event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull()
+                        ?: break
+                    if (!change.pressed) {
+                      val finalFraction = (change.position.x / width).coerceIn(0f, 1f)
+                      dragFraction = finalFraction
+                      onSeekChanged(fractionToPositionMs(finalFraction))
+                      change.consume()
+                      break
+                    }
+                    if (change.position.x != change.previousPosition.x ||
+                      change.position.y != change.previousPosition.y
+                    ) {
+                      val fraction = (change.position.x / width).coerceIn(0f, 1f)
+                      dragFraction = fraction
+                      onSeekChanged(fractionToPositionMs(fraction))
+                    }
+                    change.consume()
+                  }
+                } finally {
+                  if (isDragging) {
+                    isDragging = false
+                    onSeekFinished()
+                  }
                 }
-              )
-            }.pointerInput(safeDurationMs) {
-              detectHorizontalDragGestures(
-                onDragStart = { startOffset ->
-                  isDragging = true
-                  val width = size.width.toFloat().coerceAtLeast(1f)
-                  val fraction = (startOffset.x / width).coerceIn(0f, 1f)
-                  dragFraction = fraction
-                  onSeekChanged(fractionToPositionMs(fraction))
-                },
-                onHorizontalDrag = { change, _ ->
-                  change.consume()
-                  val width = size.width.toFloat().coerceAtLeast(1f)
-                  val fraction = (change.position.x / width).coerceIn(0f, 1f)
-                  dragFraction = fraction
-                  onSeekChanged(fractionToPositionMs(fraction))
-                },
-                onDragEnd = {
-                  isDragging = false
-                  onSeekFinished()
-                },
-                onDragCancel = {
-                  isDragging = false
-                  onSeekFinished()
-                },
-              )
+              }
             }
           } else {
             Modifier
@@ -1631,11 +1443,12 @@ private fun MxHorizontalSeekOverlay(
   deltaMs: Long,
   modifier: Modifier = Modifier,
 ) {
-  Surface(
-    modifier = modifier,
-    shape = RoundedCornerShape(20.dp),
-    color = Color.Black.copy(alpha = 0.72f),
-    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+  Box(
+    modifier =
+      modifier
+        .clip(RoundedCornerShape(20.dp))
+        .background(Color.Black.copy(alpha = 0.72f))
+        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(20.dp)),
   ) {
     Column(
       modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
@@ -1695,11 +1508,12 @@ private fun SeekGestureIndicator(
     }
   }
 
-  Surface(
-    modifier = modifier,
-    shape = RoundedCornerShape(20.dp),
-    color = Color.Black.copy(alpha = 0.72f),
-    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
+  Box(
+    modifier =
+      modifier
+        .clip(RoundedCornerShape(20.dp))
+        .background(Color.Black.copy(alpha = 0.72f))
+        .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(20.dp)),
   ) {
     Column(
       modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
@@ -1721,12 +1535,442 @@ private fun SeekGestureIndicator(
   }
 }
 
+private fun resolveInitialBrightness(
+  activity: Activity?,
+  context: Context,
+): Float {
+  val windowBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+  if (windowBrightness >= 0f) {
+    return PlayerGestureUtils.resolveEffectiveBrightness(windowBrightness, 128)
+  }
+  val sysBrightness =
+    runCatching {
+      Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+    }.getOrDefault(128)
+  return PlayerGestureUtils.resolveEffectiveBrightness(windowBrightness, sysBrightness)
+}
+
+private fun applyWindowBrightness(
+  activity: Activity?,
+  brightness: Float,
+) {
+  activity?.window?.let { win ->
+    win.attributes = win.attributes.apply { screenBrightness = brightness }
+  }
+}
+
 @Composable
-private fun VlcBrightnessOverlay(
-  brightnessRatio: Float,
+private fun VideoGestureTouchSurface(
+  enabled: Boolean,
+  activePlayer: Player?,
+  durationMs: Long,
+  audioManager: AudioManager?,
+  maxStreamVolume: Int,
+  activity: Activity?,
+  overlayState: VideoGestureOverlayState,
+  onSingleTap: () -> Unit,
+  onDoubleTap: (TapZone, Player) -> Unit,
+  onSeekCommitted: (Long) -> Unit,
+  onHorizontalDragEnded: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val clamped = brightnessRatio.coerceIn(0f, 1f)
+  val context = LocalContext.current
+  val latestPlayer by rememberUpdatedState(activePlayer)
+  val latestDurationMs by rememberUpdatedState(durationMs)
+  val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+  val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+  val latestOnSeekCommitted by rememberUpdatedState(onSeekCommitted)
+  val latestOnHorizontalDragEnded by rememberUpdatedState(onHorizontalDragEnded)
+
+  Box(
+    modifier =
+      modifier.then(
+        if (enabled) {
+          Modifier.pointerInput(audioManager, maxStreamVolume, activity, overlayState) {
+            val touchSlop = minOf(viewConfiguration.touchSlop, 6.dp.toPx())
+            val doubleTapSlop = (viewConfiguration.touchSlop * 4f).coerceAtLeast(48f)
+            val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+            coroutineScope {
+              var pendingSingleTapJob: Job? = null
+              var lastTapUptimeMs = 0L
+              var lastTapPosition = Offset.Zero
+
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                val downX = down.position.x
+                val downY = down.position.y
+                var dragMode: GestureDragMode? = null
+                var totalDragX = 0f
+                var horizontalStartPosMs = 0L
+                var dragDurationMs = 0L
+                var seekCommitted = false
+                var dragBrightness = 0.5f
+                var dragVolumeAccumulator = 0f
+                var lastAppliedStreamVolume = -1
+
+                try {
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change =
+                      event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull()
+                        ?: break
+
+                    if (change.isConsumed) {
+                      break
+                    }
+
+                    if (!change.pressed) {
+                      when (dragMode) {
+                        GestureDragMode.HORIZONTAL_SEEK -> {
+                          val player = latestPlayer
+                          if (player != null) {
+                            val committedMs = overlayState.horizontalSeekTargetMs
+                            player.seekTo(committedMs)
+                            latestOnSeekCommitted(committedMs)
+                            seekCommitted = true
+                          }
+                          overlayState.isDragging = false
+                          overlayState.gestureOverlayType = GestureOverlayType.NONE
+                          latestOnHorizontalDragEnded()
+                        }
+
+                        GestureDragMode.LEFT_BRIGHTNESS -> {
+                          overlayState.isDragging = false
+                          overlayState.hideToken++
+                        }
+
+                        GestureDragMode.RIGHT_VOLUME -> {
+                          overlayState.isDragging = false
+                          overlayState.hideToken++
+                        }
+
+                        null -> {
+                          val upTime = change.uptimeMillis
+                          val isDoubleTap =
+                            pendingSingleTapJob?.isActive == true &&
+                              (upTime - lastTapUptimeMs) <= doubleTapTimeoutMs &&
+                              (change.position - lastTapPosition).getDistance() <= doubleTapSlop
+                          if (isDoubleTap) {
+                            pendingSingleTapJob?.cancel()
+                            pendingSingleTapJob = null
+                            lastTapUptimeMs = 0L
+                            val player = latestPlayer
+                            if (player != null) {
+                              val zone =
+                                PlayerGestureUtils.determineTapZone(
+                                  offsetX = change.position.x,
+                                  containerWidth = size.width.toFloat(),
+                                )
+                              latestOnDoubleTap(zone, player)
+                            }
+                          } else {
+                            pendingSingleTapJob?.cancel()
+                            lastTapUptimeMs = upTime
+                            lastTapPosition = change.position
+                            pendingSingleTapJob =
+                              launch {
+                                delay(doubleTapTimeoutMs)
+                                latestOnSingleTap()
+                              }
+                          }
+                          change.consume()
+                        }
+                      }
+                      break
+                    }
+
+                    if (dragMode == null) {
+                      val dx = change.position.x - downX
+                      val dy = change.position.y - downY
+                      val absDx = abs(dx)
+                      val absDy = abs(dy)
+                      if (absDx > touchSlop || absDy > touchSlop) {
+                        pendingSingleTapJob?.cancel()
+                        pendingSingleTapJob = null
+                        lastTapUptimeMs = 0L
+
+                        if (absDx > absDy) {
+                          val player = latestPlayer
+                          if (player != null) {
+                            dragMode = GestureDragMode.HORIZONTAL_SEEK
+                            horizontalStartPosMs = player.currentPosition.coerceAtLeast(0L)
+                            dragDurationMs =
+                              player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                                ?: latestDurationMs
+                            totalDragX = dx
+                            val rawDelta =
+                              PlayerGestureUtils.calculateHorizontalSeekDeltaMs(
+                                totalDragX = totalDragX,
+                                containerWidth = size.width.toFloat(),
+                              )
+                            val target =
+                              PlayerGestureUtils.calculateClampedSeekPosition(
+                                currentMs = horizontalStartPosMs,
+                                deltaMs = rawDelta,
+                                durationMs = dragDurationMs,
+                              )
+                            overlayState.horizontalSeekTargetMs = target
+                            overlayState.horizontalSeekDeltaMs = target - horizontalStartPosMs
+                            overlayState.isDragging = true
+                            overlayState.gestureOverlayType = GestureOverlayType.HORIZONTAL_SEEK
+                            change.consume()
+                          }
+                        } else {
+                          val side =
+                            PlayerGestureUtils.determineVerticalDragSide(
+                              startX = downX,
+                              containerWidth = size.width.toFloat(),
+                            )
+                          when (side) {
+                            VerticalDragSide.LEFT_BRIGHTNESS -> {
+                              dragMode = GestureDragMode.LEFT_BRIGHTNESS
+                              val initialBrightness =
+                                resolveInitialBrightness(activity = activity, context = context)
+                              dragBrightness =
+                                PlayerGestureUtils.calculateNextBrightness(
+                                  currentBrightness = initialBrightness,
+                                  dragDeltaY = dy,
+                                  dragAreaHeightPx = size.height.toFloat(),
+                                )
+                              overlayState.activeBrightness = dragBrightness
+                              applyWindowBrightness(activity, dragBrightness)
+                              overlayState.isDragging = true
+                              overlayState.gestureOverlayType = GestureOverlayType.BRIGHTNESS
+                              change.consume()
+                            }
+
+                            VerticalDragSide.RIGHT_VOLUME -> {
+                              if (audioManager != null) {
+                                dragMode = GestureDragMode.RIGHT_VOLUME
+                                val currentVol =
+                                  audioManager
+                                    .getStreamVolume(AudioManager.STREAM_MUSIC)
+                                    .coerceIn(0, maxStreamVolume)
+                                lastAppliedStreamVolume = currentVol
+                                dragVolumeAccumulator =
+                                  PlayerGestureUtils.calculateNextVolumeAccumulator(
+                                    currentAccumulator = currentVol.toFloat(),
+                                    dragDeltaY = dy,
+                                    dragAreaHeightPx = size.height.toFloat(),
+                                    maxVolume = maxStreamVolume,
+                                  )
+                                overlayState.activeVolume =
+                                  (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(
+                                    0f,
+                                    1f,
+                                  )
+                                val newIntVolume =
+                                  PlayerGestureUtils.resolveVolumeStepIfChanged(
+                                    accumulator = dragVolumeAccumulator,
+                                    maxVolume = maxStreamVolume,
+                                    lastAppliedStep = lastAppliedStreamVolume,
+                                  )
+                                if (newIntVolume != null) {
+                                  audioManager.setStreamVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                    newIntVolume,
+                                    0,
+                                  )
+                                  lastAppliedStreamVolume = newIntVolume
+                                }
+                                overlayState.isDragging = true
+                                overlayState.gestureOverlayType = GestureOverlayType.VOLUME
+                                change.consume()
+                              }
+                            }
+
+                            null -> Unit
+                          }
+                        }
+                      }
+                    } else {
+                      val delta = change.positionChange()
+                      when (dragMode) {
+                        GestureDragMode.HORIZONTAL_SEEK -> {
+                          if (delta.x != 0f) {
+                            change.consume()
+                            totalDragX += delta.x
+                            val rawDelta =
+                              PlayerGestureUtils.calculateHorizontalSeekDeltaMs(
+                                totalDragX = totalDragX,
+                                containerWidth = size.width.toFloat(),
+                              )
+                            val target =
+                              PlayerGestureUtils.calculateClampedSeekPosition(
+                                currentMs = horizontalStartPosMs,
+                                deltaMs = rawDelta,
+                                durationMs = dragDurationMs,
+                              )
+                            overlayState.horizontalSeekTargetMs = target
+                            overlayState.horizontalSeekDeltaMs = target - horizontalStartPosMs
+                          }
+                        }
+
+                        GestureDragMode.LEFT_BRIGHTNESS -> {
+                          if (delta.y != 0f) {
+                            change.consume()
+                            dragBrightness =
+                              PlayerGestureUtils.calculateNextBrightness(
+                                currentBrightness = dragBrightness,
+                                dragDeltaY = delta.y,
+                                dragAreaHeightPx = size.height.toFloat(),
+                              )
+                            overlayState.activeBrightness = dragBrightness
+                            applyWindowBrightness(activity, dragBrightness)
+                          }
+                        }
+
+                        GestureDragMode.RIGHT_VOLUME -> {
+                          if (audioManager != null && delta.y != 0f) {
+                            change.consume()
+                            dragVolumeAccumulator =
+                              PlayerGestureUtils.calculateNextVolumeAccumulator(
+                                currentAccumulator = dragVolumeAccumulator,
+                                dragDeltaY = delta.y,
+                                dragAreaHeightPx = size.height.toFloat(),
+                                maxVolume = maxStreamVolume,
+                              )
+                            overlayState.activeVolume =
+                              (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                            val newIntVolume =
+                              PlayerGestureUtils.resolveVolumeStepIfChanged(
+                                accumulator = dragVolumeAccumulator,
+                                maxVolume = maxStreamVolume,
+                                lastAppliedStep = lastAppliedStreamVolume,
+                              )
+                            if (newIntVolume != null) {
+                              audioManager.setStreamVolume(
+                                AudioManager.STREAM_MUSIC,
+                                newIntVolume,
+                                0,
+                              )
+                              lastAppliedStreamVolume = newIntVolume
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                } finally {
+                  when (dragMode) {
+                    GestureDragMode.HORIZONTAL_SEEK -> {
+                      if (!seekCommitted) {
+                        overlayState.isDragging = false
+                        if (overlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK) {
+                          overlayState.gestureOverlayType = GestureOverlayType.NONE
+                        }
+                      }
+                    }
+
+                    GestureDragMode.LEFT_BRIGHTNESS,
+                    GestureDragMode.RIGHT_VOLUME -> {
+                      if (overlayState.isDragging) {
+                        overlayState.isDragging = false
+                        overlayState.hideToken++
+                      }
+                    }
+
+                    null -> Unit
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          Modifier
+        }
+      )
+  )
+}
+
+@Composable
+private fun VideoGestureOverlays(
+  overlayState: VideoGestureOverlayState,
+  modifier: Modifier = Modifier,
+) {
+  LaunchedEffect(overlayState.hideToken, overlayState.isDragging, overlayState.gestureOverlayType) {
+    val type = overlayState.gestureOverlayType
+    if ((type == GestureOverlayType.BRIGHTNESS || type == GestureOverlayType.VOLUME) &&
+      !overlayState.isDragging
+    ) {
+      delay(900L)
+      if (!overlayState.isDragging && overlayState.gestureOverlayType == type) {
+        overlayState.gestureOverlayType = GestureOverlayType.NONE
+      }
+    }
+  }
+
+  Box(modifier = modifier) {
+    HorizontalSeekOverlaySlot(
+      overlayState = overlayState,
+      modifier = Modifier.align(Alignment.Center),
+    )
+    BrightnessOverlaySlot(
+      overlayState = overlayState,
+      modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
+    )
+    VolumeOverlaySlot(
+      overlayState = overlayState,
+      modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
+    )
+  }
+}
+
+@Composable
+private fun HorizontalSeekOverlaySlot(
+  overlayState: VideoGestureOverlayState,
+  modifier: Modifier = Modifier,
+) {
+  AnimatedVisibility(
+    visible = overlayState.gestureOverlayType == GestureOverlayType.HORIZONTAL_SEEK,
+    enter = fadeIn(),
+    exit = fadeOut(),
+    modifier = modifier,
+  ) {
+    MxHorizontalSeekOverlay(
+      targetPositionMs = overlayState.horizontalSeekTargetMs,
+      deltaMs = overlayState.horizontalSeekDeltaMs,
+    )
+  }
+}
+
+@Composable
+private fun BrightnessOverlaySlot(
+  overlayState: VideoGestureOverlayState,
+  modifier: Modifier = Modifier,
+) {
+  AnimatedVisibility(
+    visible = overlayState.gestureOverlayType == GestureOverlayType.BRIGHTNESS,
+    enter = fadeIn(),
+    exit = fadeOut(),
+    modifier = modifier,
+  ) {
+    VlcBrightnessOverlay(brightnessRatioProvider = { overlayState.activeBrightness })
+  }
+}
+
+@Composable
+private fun VolumeOverlaySlot(
+  overlayState: VideoGestureOverlayState,
+  modifier: Modifier = Modifier,
+) {
+  AnimatedVisibility(
+    visible = overlayState.gestureOverlayType == GestureOverlayType.VOLUME,
+    enter = fadeIn(),
+    exit = fadeOut(),
+    modifier = modifier,
+  ) {
+    VlcVolumeOverlay(volumeRatioProvider = { overlayState.activeVolume })
+  }
+}
+
+@Composable
+private fun VlcBrightnessOverlay(
+  brightnessRatioProvider: () -> Float,
+  modifier: Modifier = Modifier,
+) {
+  val clamped = brightnessRatioProvider().coerceIn(0f, 1f)
   val percent = (clamped * 100f).roundToInt().coerceIn(1, 100)
   val icon =
     when {
@@ -1739,16 +1983,17 @@ private fun VlcBrightnessOverlay(
     fillRatio = clamped,
     percentText = stringResource(R.string.player_brightness_percent, percent),
     icon = icon,
-    modifier = modifier,
+    modifier = modifier.testTag("vlc_brightness_overlay"),
   )
 }
 
 @Composable
 private fun VlcVolumeOverlay(
-  volumeRatio: Float,
+  volumeRatioProvider: () -> Float,
   modifier: Modifier = Modifier,
+  isGlassStyle: Boolean = false,
 ) {
-  val clamped = volumeRatio.coerceIn(0f, 1f)
+  val clamped = volumeRatioProvider().coerceIn(0f, 1f)
   val percent = (clamped * 100f).roundToInt()
 
   VlcVerticalMeterOverlay(
@@ -1757,7 +2002,8 @@ private fun VlcVolumeOverlay(
     icon =
       if (percent == 0) Icons.AutoMirrored.Rounded.VolumeOff
       else Icons.AutoMirrored.Rounded.VolumeUp,
-    modifier = modifier,
+    isGlassStyle = isGlassStyle,
+    modifier = modifier.testTag("vlc_volume_overlay"),
   )
 }
 
@@ -1767,15 +2013,36 @@ private fun VlcVerticalMeterOverlay(
   percentText: String,
   icon: ImageVector,
   modifier: Modifier = Modifier,
+  isGlassStyle: Boolean = false,
 ) {
   val clamped = fillRatio.coerceIn(0f, 1f)
+  val shape = RoundedCornerShape(20.dp)
+  val containerModifier =
+    if (isGlassStyle) {
+      modifier
+        .clip(shape)
+        .background(Color(0xFF10141E).copy(alpha = 0.56f))
+        .background(Color.White.copy(alpha = 0.12f))
+        .border(
+          1.dp,
+          Brush.linearGradient(
+            listOf(
+              Color.White.copy(alpha = 0.45f),
+              Color.White.copy(alpha = 0.08f),
+              Color.White.copy(alpha = 0.25f),
+            )
+          ),
+          shape,
+        )
+    } else {
+      modifier
+        .clip(shape)
+        .background(Color.Black.copy(alpha = 0.76f))
+        .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+    }
+  val activeBarColor = if (isGlassStyle) Color(0xFF67E8F9) else VlcAccentOrange
 
-  Surface(
-    modifier = modifier,
-    shape = RoundedCornerShape(20.dp),
-    color = Color.Black.copy(alpha = 0.76f),
-    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-  ) {
+  Box(modifier = containerModifier) {
     Column(
       modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
@@ -1787,21 +2054,21 @@ private fun VlcVerticalMeterOverlay(
         color = Color.White,
       )
 
-      Box(
-        modifier =
-          Modifier.width(8.dp)
-            .height(120.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(Color.White.copy(alpha = 0.22f)),
-        contentAlignment = Alignment.BottomCenter,
-      ) {
-        Box(
-          modifier =
-            Modifier.fillMaxWidth()
-              .fillMaxHeight(clamped)
-              .clip(RoundedCornerShape(4.dp))
-              .background(VlcAccentOrange)
+      Canvas(modifier = Modifier.width(8.dp).height(120.dp)) {
+        val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+        drawRoundRect(
+          color = Color.White.copy(alpha = 0.22f),
+          cornerRadius = corner,
         )
+        val fillHeight = size.height * clamped
+        if (fillHeight > 0f) {
+          drawRoundRect(
+            color = activeBarColor,
+            topLeft = Offset(0f, size.height - fillHeight),
+            size = Size(size.width, fillHeight),
+            cornerRadius = corner,
+          )
+        }
       }
 
       Icon(
@@ -1811,6 +2078,355 @@ private fun VlcVerticalMeterOverlay(
         modifier = Modifier.size(20.dp),
       )
     }
+  }
+}
+
+@Composable
+private fun AudioGestureTouchSurface(
+  enabled: Boolean,
+  audioManager: AudioManager?,
+  maxStreamVolume: Int,
+  canGoNext: Boolean,
+  canGoPrevious: Boolean,
+  gestureState: AudioGestureState,
+  onSwipeNext: () -> Unit,
+  onSwipePrevious: () -> Unit,
+  modifier: Modifier = Modifier,
+  content: @Composable () -> Unit,
+) {
+  val latestCanGoNext by rememberUpdatedState(canGoNext)
+  val latestCanGoPrevious by rememberUpdatedState(canGoPrevious)
+  val latestOnSwipeNext by rememberUpdatedState(onSwipeNext)
+  val latestOnSwipePrevious by rememberUpdatedState(onSwipePrevious)
+
+  Box(
+    modifier =
+      modifier.then(
+        if (enabled) {
+          Modifier.pointerInput(audioManager, maxStreamVolume, gestureState) {
+            val touchSlop = minOf(viewConfiguration.touchSlop, 6.dp.toPx())
+            val swipeThresholdPx = 72.dp.toPx()
+            val flingVelocityThresholdPx = 550.dp.toPx()
+            val maxCardTranslationPx = 140.dp.toPx()
+
+            coroutineScope {
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                val downX = down.position.x
+                val downY = down.position.y
+                var isHorizontalLocked = false
+                var isVerticalLocked = false
+                var totalDragX = 0f
+                var dragVolumeAccumulator = 0f
+                var lastAppliedStreamVolume = -1
+                val velocityTracker = VelocityTracker().apply {
+                  addPosition(down.uptimeMillis, down.position)
+                }
+
+                try {
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change =
+                      event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull()
+                        ?: break
+
+                    if (change.isConsumed) {
+                      break
+                    }
+
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                    if (!change.pressed) {
+                      if (isHorizontalLocked) {
+                        val endTranslation = gestureState.dragTranslationX
+                        val velocityX = velocityTracker.calculateVelocity().x
+                        val direction =
+                          PlayerGestureUtils.resolveAudioTrackSwipe(
+                            totalDragX = totalDragX,
+                            velocityX = velocityX,
+                            distanceThresholdPx = swipeThresholdPx,
+                            velocityThresholdPxPerSec = flingVelocityThresholdPx,
+                            canGoNext = latestCanGoNext,
+                            canGoPrevious = latestCanGoPrevious,
+                          )
+                        when (direction) {
+                          AudioSwipeDirection.NEXT -> latestOnSwipeNext()
+                          AudioSwipeDirection.PREVIOUS -> latestOnSwipePrevious()
+                          null -> Unit
+                        }
+                        gestureState.swipeHintDirection = null
+                        gestureState.isHorizontalDragging = false
+                        gestureState.dragTranslationX = 0f
+                        launch {
+                          gestureState.releaseAnimatable.snapTo(endTranslation)
+                          gestureState.releaseAnimatable.animateTo(
+                            targetValue = 0f,
+                            animationSpec =
+                              spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                              ),
+                          )
+                        }
+                        change.consume()
+                      } else if (isVerticalLocked) {
+                        gestureState.isVolumeDragging = false
+                        gestureState.volumeHideToken++
+                        change.consume()
+                      }
+                      break
+                    }
+
+                    if (!isHorizontalLocked && !isVerticalLocked) {
+                      val dx = change.position.x - downX
+                      val dy = change.position.y - downY
+                      val absDx = abs(dx)
+                      val absDy = abs(dy)
+                      if (absDx > touchSlop || absDy > touchSlop) {
+                        if (absDx > absDy) {
+                          isHorizontalLocked = true
+                          totalDragX = dx
+                          launch { gestureState.releaseAnimatable.stop() }
+                          gestureState.isHorizontalDragging = true
+                          gestureState.dragTranslationX =
+                            PlayerGestureUtils.calculateAudioCardTranslationX(
+                              totalDragX = totalDragX,
+                              canGoNext = latestCanGoNext,
+                              canGoPrevious = latestCanGoPrevious,
+                              maxTranslationPx = maxCardTranslationPx,
+                            )
+                          gestureState.swipeHintDirection =
+                            when {
+                              totalDragX < -12f && latestCanGoNext -> AudioSwipeDirection.NEXT
+                              totalDragX > 12f && latestCanGoPrevious -> AudioSwipeDirection.PREVIOUS
+                              else -> null
+                            }
+                          change.consume()
+                        } else if (audioManager != null) {
+                          isVerticalLocked = true
+                          val currentVol =
+                            audioManager
+                              .getStreamVolume(AudioManager.STREAM_MUSIC)
+                              .coerceIn(0, maxStreamVolume)
+                          lastAppliedStreamVolume = currentVol
+                          dragVolumeAccumulator =
+                            PlayerGestureUtils.calculateNextVolumeAccumulator(
+                              currentAccumulator = currentVol.toFloat(),
+                              dragDeltaY = dy,
+                              dragAreaHeightPx = size.height.toFloat(),
+                              maxVolume = maxStreamVolume,
+                            )
+                          gestureState.activeVolume =
+                            (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                          val newIntVolume =
+                            PlayerGestureUtils.resolveVolumeStepIfChanged(
+                              accumulator = dragVolumeAccumulator,
+                              maxVolume = maxStreamVolume,
+                              lastAppliedStep = lastAppliedStreamVolume,
+                            )
+                          if (newIntVolume != null) {
+                            audioManager.setStreamVolume(
+                              AudioManager.STREAM_MUSIC,
+                              newIntVolume,
+                              0,
+                            )
+                            lastAppliedStreamVolume = newIntVolume
+                          }
+                          gestureState.isVolumeDragging = true
+                          gestureState.isVolumeVisible = true
+                          change.consume()
+                        }
+                      }
+                    } else if (isHorizontalLocked) {
+                      val delta = change.positionChange()
+                      if (delta.x != 0f) {
+                        change.consume()
+                        totalDragX += delta.x
+                        gestureState.dragTranslationX =
+                          PlayerGestureUtils.calculateAudioCardTranslationX(
+                            totalDragX = totalDragX,
+                            canGoNext = latestCanGoNext,
+                            canGoPrevious = latestCanGoPrevious,
+                            maxTranslationPx = maxCardTranslationPx,
+                          )
+                        gestureState.swipeHintDirection =
+                          when {
+                            totalDragX < -12f && latestCanGoNext -> AudioSwipeDirection.NEXT
+                            totalDragX > 12f && latestCanGoPrevious -> AudioSwipeDirection.PREVIOUS
+                            else -> null
+                          }
+                      }
+                    } else if (isVerticalLocked && audioManager != null) {
+                      val delta = change.positionChange()
+                      if (delta.y != 0f) {
+                        change.consume()
+                        dragVolumeAccumulator =
+                          PlayerGestureUtils.calculateNextVolumeAccumulator(
+                            currentAccumulator = dragVolumeAccumulator,
+                            dragDeltaY = delta.y,
+                            dragAreaHeightPx = size.height.toFloat(),
+                            maxVolume = maxStreamVolume,
+                          )
+                        gestureState.activeVolume =
+                          (dragVolumeAccumulator / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                        val newIntVolume =
+                          PlayerGestureUtils.resolveVolumeStepIfChanged(
+                            accumulator = dragVolumeAccumulator,
+                            maxVolume = maxStreamVolume,
+                            lastAppliedStep = lastAppliedStreamVolume,
+                          )
+                        if (newIntVolume != null) {
+                          audioManager.setStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            newIntVolume,
+                            0,
+                          )
+                          lastAppliedStreamVolume = newIntVolume
+                        }
+                      }
+                    }
+                  }
+                } finally {
+                  if (isHorizontalLocked && gestureState.isHorizontalDragging) {
+                    gestureState.isHorizontalDragging = false
+                    gestureState.swipeHintDirection = null
+                    gestureState.dragTranslationX = 0f
+                    launch { gestureState.releaseAnimatable.animateTo(0f) }
+                  }
+                  if (isVerticalLocked && gestureState.isVolumeDragging) {
+                    gestureState.isVolumeDragging = false
+                    gestureState.volumeHideToken++
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          Modifier
+        }
+      ),
+  ) {
+    content()
+  }
+}
+
+@Composable
+private fun AudioGestureOverlays(
+  gestureState: AudioGestureState,
+  modifier: Modifier = Modifier,
+) {
+  LaunchedEffect(
+    gestureState.volumeHideToken,
+    gestureState.isVolumeDragging,
+    gestureState.isVolumeVisible,
+  ) {
+    if (gestureState.isVolumeVisible && !gestureState.isVolumeDragging) {
+      delay(900L)
+      if (!gestureState.isVolumeDragging) {
+        gestureState.isVolumeVisible = false
+      }
+    }
+  }
+
+  Box(modifier = modifier) {
+    AudioSwipeHintSlot(
+      gestureState = gestureState,
+      modifier =
+        Modifier.align(Alignment.BottomCenter)
+          .navigationBarsPadding()
+          .padding(bottom = 28.dp),
+    )
+    AudioVolumeOverlaySlot(
+      gestureState = gestureState,
+      modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
+    )
+  }
+}
+
+@Composable
+private fun AudioSwipeHintSlot(
+  gestureState: AudioGestureState,
+  modifier: Modifier = Modifier,
+) {
+  val direction = gestureState.swipeHintDirection
+  AnimatedVisibility(
+    visible = direction != null,
+    enter = fadeIn(),
+    exit = fadeOut(),
+    modifier = modifier,
+  ) {
+    direction?.let { activeDir ->
+      val shape = RoundedCornerShape(20.dp)
+      val isNext = activeDir == AudioSwipeDirection.NEXT
+      Box(
+        modifier =
+          Modifier.testTag("audio_swipe_hint")
+            .clip(shape)
+            .background(Color(0xFF10141E).copy(alpha = 0.62f))
+            .background(Color.White.copy(alpha = 0.14f))
+            .border(
+              1.dp,
+              Brush.linearGradient(
+                listOf(
+                  Color.White.copy(alpha = 0.48f),
+                  Color.White.copy(alpha = 0.10f),
+                  Color.White.copy(alpha = 0.28f),
+                )
+              ),
+              shape,
+            ),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (!isNext) {
+            Icon(
+              imageVector = Icons.Rounded.SkipPrevious,
+              contentDescription = null,
+              tint = Color(0xFF67E8F9),
+              modifier = Modifier.size(20.dp),
+            )
+          }
+          Text(
+            text =
+              stringResource(
+                if (isNext) R.string.player_action_next else R.string.player_action_previous
+              ),
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+          )
+          if (isNext) {
+            Icon(
+              imageVector = Icons.Rounded.SkipNext,
+              contentDescription = null,
+              tint = Color(0xFF67E8F9),
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AudioVolumeOverlaySlot(
+  gestureState: AudioGestureState,
+  modifier: Modifier = Modifier,
+) {
+  AnimatedVisibility(
+    visible = gestureState.isVolumeVisible,
+    enter = fadeIn(),
+    exit = fadeOut(),
+    modifier = modifier,
+  ) {
+    VlcVolumeOverlay(
+      volumeRatioProvider = { gestureState.activeVolume },
+      isGlassStyle = true,
+    )
   }
 }
 
@@ -2149,11 +2765,13 @@ private fun AudioLiquidGlassCard(
   onPlayPauseClick: () -> Unit,
   onNextClick: () -> Unit,
   modifier: Modifier = Modifier,
+  cardTranslationXProvider: () -> Float = { 0f },
 ) {
   val safeDurationMs = durationMs.coerceAtLeast(0L)
   val clampedPosMs =
     if (safeDurationMs > 0L) positionMs.coerceIn(0L, safeDurationMs) else positionMs.coerceAtLeast(0L)
   var showRemainingTime by rememberSaveable { mutableStateOf(true) }
+  val scrollState = rememberScrollState()
 
   val glassBorderBrush =
     Brush.linearGradient(
@@ -2167,16 +2785,27 @@ private fun AudioLiquidGlassCard(
 
   BoxWithConstraints(modifier = modifier.navigationBarsPadding()) {
     val viewportHeight = maxHeight
+    val allowVerticalScroll = viewportHeight < 340.dp
     Box(
       modifier =
         Modifier.fillMaxSize()
-          .verticalScroll(rememberScrollState())
+          .then(
+            if (allowVerticalScroll) {
+              Modifier.verticalScroll(scrollState)
+            } else {
+              Modifier
+            }
+          )
           .heightIn(min = viewportHeight)
           .padding(horizontal = 24.dp, vertical = 12.dp),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
-        modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp).testTag("audio_liquid_glass_card"),
+        modifier =
+          Modifier.fillMaxWidth()
+            .widthIn(max = 380.dp)
+            .graphicsLayer { translationX = cardTranslationXProvider() }
+            .testTag("audio_liquid_glass_card"),
         shape = RoundedCornerShape(28.dp),
         color = Color(0xFF10141E).copy(alpha = 0.45f),
         border = BorderStroke(1.dp, glassBorderBrush),
@@ -2307,7 +2936,7 @@ private fun AudioLiquidGlassCard(
               enabled = safeDurationMs > 0L,
               onSeekChanged = onSeekChanged,
               onSeekFinished = onSeekFinished,
-              modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+              modifier = Modifier.weight(1f).padding(horizontal = 6.dp).testTag("audio_seek_bar"),
             )
 
             Text(
@@ -2341,71 +2970,81 @@ private fun AudioLiquidGlassCard(
           Spacer(modifier = Modifier.height(14.dp))
 
           // Glass pill transport controls: Previous, glowing Play/Pause, Next
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalAlignment = Alignment.CenterVertically,
+          Box(
+            modifier =
+              Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                  val down = awaitFirstDown(requireUnconsumed = false)
+                  down.consume()
+                }
+              },
           ) {
-            LiquidGlassIconButton(
-              onClick = onPreviousClick,
-              enabled = canSkip,
-              contentDescription = stringResource(R.string.player_action_previous),
-              icon = Icons.Rounded.SkipPrevious,
-              buttonSize = 44.dp,
-              iconSize = 22.dp,
-            )
-
-            Surface(
-              onClick = onPlayPauseClick,
-              shape = CircleShape,
-              color = Color.White.copy(alpha = 0.24f),
-              border =
-                BorderStroke(
-                  1.5.dp,
-                  Brush.linearGradient(
-                    listOf(
-                      Color.White.copy(alpha = 0.72f),
-                      Color(0xFF67E8F9).copy(alpha = 0.45f),
-                      Color.White.copy(alpha = 0.40f),
-                    )
-                  ),
-                ),
-              shadowElevation = 10.dp,
-              modifier = Modifier.size(54.dp),
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(18.dp),
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              Box(
-                modifier =
-                  Modifier.fillMaxSize()
-                    .background(
-                      Brush.radialGradient(
-                        colors =
-                          listOf(
-                            Color.White.copy(alpha = 0.34f),
-                            Color(0xFF06B6D4).copy(alpha = 0.22f),
-                          )
+              LiquidGlassIconButton(
+                onClick = onPreviousClick,
+                enabled = canSkip,
+                contentDescription = stringResource(R.string.player_action_previous),
+                icon = Icons.Rounded.SkipPrevious,
+                buttonSize = 44.dp,
+                iconSize = 22.dp,
+              )
+
+              Surface(
+                onClick = onPlayPauseClick,
+                shape = CircleShape,
+                color = Color.White.copy(alpha = 0.24f),
+                border =
+                  BorderStroke(
+                    1.5.dp,
+                    Brush.linearGradient(
+                      listOf(
+                        Color.White.copy(alpha = 0.72f),
+                        Color(0xFF67E8F9).copy(alpha = 0.45f),
+                        Color.White.copy(alpha = 0.40f),
                       )
                     ),
-                contentAlignment = Alignment.Center,
+                  ),
+                shadowElevation = 10.dp,
+                modifier = Modifier.size(54.dp),
               ) {
-                Icon(
-                  imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                  contentDescription =
-                    stringResource(
-                      if (isPlaying) R.string.player_action_pause else R.string.player_action_play
-                    ),
-                  tint = Color.White,
-                  modifier = Modifier.size(28.dp),
-                )
+                Box(
+                  modifier =
+                    Modifier.fillMaxSize()
+                      .background(
+                        Brush.radialGradient(
+                          colors =
+                            listOf(
+                              Color.White.copy(alpha = 0.34f),
+                              Color(0xFF06B6D4).copy(alpha = 0.22f),
+                            )
+                        )
+                      ),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription =
+                      stringResource(
+                        if (isPlaying) R.string.player_action_pause else R.string.player_action_play
+                      ),
+                    tint = Color.White,
+                    modifier = Modifier.size(28.dp),
+                  )
+                }
               }
-            }
 
-            LiquidGlassIconButton(
-              onClick = onNextClick,
-              enabled = canSkip,
-              contentDescription = stringResource(R.string.player_action_next),
-              icon = Icons.Rounded.SkipNext,
-              buttonSize = 44.dp,
-              iconSize = 22.dp,
-            )
+              LiquidGlassIconButton(
+                onClick = onNextClick,
+                enabled = canSkip,
+                contentDescription = stringResource(R.string.player_action_next),
+                icon = Icons.Rounded.SkipNext,
+                buttonSize = 44.dp,
+                iconSize = 22.dp,
+              )
+            }
           }
         }
       }

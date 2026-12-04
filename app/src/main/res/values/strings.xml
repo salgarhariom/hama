@@ -109,6 +109,9 @@
     <string name="music_filtered_empty_title">No tracks match folder filter</string>
     <string name="music_filtered_empty_subtitle">Choose music folders to include or reset to show all non-recording audio folders.</string>
     <string name="player_toggle_time_mode">Toggle remaining or total time</string>
+    <string name="mini_player_playing">Playing in background</string>
+    <string name="mini_player_paused">Paused</string>
+    <string name="mini_player_close">Close mini player</string>
     <plurals name="music_folder_track_count">
         <item quantity="one">%1$d track</item>
         <item quantity="other">%1$d tracks</item>

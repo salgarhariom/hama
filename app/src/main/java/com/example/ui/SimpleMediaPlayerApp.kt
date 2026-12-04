@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.content.ComponentName
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -8,18 +9,32 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -30,9 +45,11 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -44,18 +61,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.example.R
 import com.example.media.AndroidMediaStoreRepository
 import com.example.media.AudioItem
@@ -73,6 +97,7 @@ import com.example.permissions.MediaPermissionHelper
 import com.example.permissions.MediaPermissionStatus
 import com.example.permissions.findActivity
 import com.example.player.PlayableItem
+import com.example.player.PlaybackService
 import com.example.player.findPlayableStartIndex
 import com.example.player.toPlayableItem
 import com.example.settings.DeveloperSettingsState
@@ -94,7 +119,18 @@ private data class ActivePlayback(
   val playlist: List<PlayableItem>,
   val startIndex: Int,
   val fromOtherTab: Boolean = false,
+  val reuseExistingSession: Boolean = false,
 )
+
+private data class BackgroundAudioSession(
+  val playlist: List<PlayableItem>,
+  val currentIndex: Int,
+  val fromOtherTab: Boolean = false,
+  val isPlaying: Boolean = false,
+) {
+  val currentItem: PlayableItem?
+    get() = playlist.getOrNull(currentIndex.coerceIn(0, (playlist.size - 1).coerceAtLeast(0)))
+}
 
 @Composable
 fun SimpleMediaPlayerApp(
@@ -140,6 +176,9 @@ fun SimpleMediaPlayerApp(
   var selectedTab by rememberSaveable { mutableStateOf(MediaTab.VIDEOS) }
   var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
   var activePlayback by remember { mutableStateOf<ActivePlayback?>(null) }
+  var backgroundAudioSession by remember { mutableStateOf<BackgroundAudioSession?>(null) }
+  var persistentMediaController by remember { mutableStateOf<MediaController?>(null) }
+  var persistentTestAudioPlayer by remember { mutableStateOf<Player?>(null) }
 
   // Strictly temporary in-memory session state for Other tab (never persisted).
   var otherTabState by remember { mutableStateOf(OtherTabSessionState()) }
@@ -321,6 +360,113 @@ fun SimpleMediaPlayerApp(
       null
     }
 
+  val hasBackgroundAudioSession = backgroundAudioSession != null
+  if (!isInspectionMode && playerFactoryOverride == null && hasBackgroundAudioSession) {
+    DisposableEffect(context) {
+      val sessionToken =
+        SessionToken(context, ComponentName(context, PlaybackService::class.java))
+      val controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
+      controllerFuture.addListener(
+        {
+          runCatching { controllerFuture.get() }.getOrNull()?.let { controller ->
+            persistentMediaController = controller
+          }
+        },
+        ContextCompat.getMainExecutor(context),
+      )
+      onDispose {
+        persistentMediaController = null
+        MediaController.releaseFuture(controllerFuture)
+      }
+    }
+  }
+
+  val activeAudioPlayer: Player? =
+    if (hasBackgroundAudioSession) {
+      persistentTestAudioPlayer ?: persistentMediaController
+    } else {
+      null
+    }
+
+  if (activeAudioPlayer != null) {
+    DisposableEffect(activeAudioPlayer) {
+      val listener =
+        object : Player.Listener {
+          override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val currentSession = backgroundAudioSession ?: return
+            val liveIdx = activeAudioPlayer.currentMediaItemIndex
+            if (liveIdx in currentSession.playlist.indices && liveIdx != currentSession.currentIndex) {
+              backgroundAudioSession = currentSession.copy(currentIndex = liveIdx)
+            }
+          }
+
+          override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val currentSession = backgroundAudioSession ?: return
+            if (activeAudioPlayer.playbackState != Player.STATE_IDLE || isPlaying) {
+              backgroundAudioSession = currentSession.copy(isPlaying = isPlaying)
+            }
+          }
+
+          override fun onPlaybackStateChanged(playbackState: Int) {
+            val currentSession = backgroundAudioSession ?: return
+            if (playbackState == Player.STATE_ENDED) {
+              backgroundAudioSession = currentSession.copy(isPlaying = false)
+            }
+          }
+        }
+      activeAudioPlayer.addListener(listener)
+      onDispose { activeAudioPlayer.removeListener(listener) }
+    }
+  }
+
+  fun stopBackgroundAudioSession() {
+    val player = activeAudioPlayer
+    player?.pause()
+    player?.stop()
+    player?.clearMediaItems()
+    backgroundAudioSession = null
+    persistentTestAudioPlayer = null
+  }
+
+  fun startAudioPlayback(
+    playlist: List<PlayableItem>,
+    startIndex: Int,
+    fromOtherTab: Boolean,
+  ) {
+    if (playerFactoryOverride != null && persistentTestAudioPlayer == null) {
+      persistentTestAudioPlayer = playerFactoryOverride.invoke()
+    }
+    backgroundAudioSession =
+      BackgroundAudioSession(
+        playlist = playlist,
+        currentIndex = startIndex,
+        fromOtherTab = fromOtherTab,
+        isPlaying = true,
+      )
+    activePlayback =
+      ActivePlayback(
+        playlist = playlist,
+        startIndex = startIndex,
+        fromOtherTab = fromOtherTab,
+        reuseExistingSession = false,
+      )
+  }
+
+  fun startVideoPlayback(
+    playlist: List<PlayableItem>,
+    startIndex: Int,
+    fromOtherTab: Boolean,
+  ) {
+    stopBackgroundAudioSession()
+    activePlayback =
+      ActivePlayback(
+        playlist = playlist,
+        startIndex = startIndex,
+        fromOtherTab = fromOtherTab,
+        reuseExistingSession = false,
+      )
+  }
+
   if (!isInspectionMode) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
       systemPermissionStatus = MediaPermissionHelper.checkStatus(context)
@@ -345,7 +491,12 @@ fun SimpleMediaPlayerApp(
         otherScanJob?.cancel()
         otherScanJob = null
         otherTabState = OtherTabSessionState()
-        if (activePlayback?.fromOtherTab == true) {
+        val currentPlayback = activePlayback
+        val isCurrentAudio =
+          currentPlayback?.let { pb ->
+            pb.playlist.getOrNull(pb.startIndex)?.isAudio == true
+          } == true
+        if (currentPlayback?.fromOtherTab == true && !isCurrentAudio) {
           activePlayback = null
         }
       }
@@ -365,13 +516,21 @@ fun SimpleMediaPlayerApp(
 
   val playback = activePlayback
   if (playback != null) {
+    val isAudioSession = playback.playlist.getOrNull(playback.startIndex)?.isAudio == true
     key(playback) {
-      val testPlayer = remember(playback, playerFactoryOverride) { playerFactoryOverride?.invoke() }
+      val screenPlayerOverride =
+        if (isAudioSession) {
+          activeAudioPlayer
+        } else {
+          remember(playback, playerFactoryOverride) { playerFactoryOverride?.invoke() }
+        }
       PlayerScreen(
         playlist = playback.playlist,
         startIndex = playback.startIndex,
         onBack = { activePlayback = null },
-        playerOverride = testPlayer,
+        playerOverride = screenPlayerOverride,
+        reuseExistingPlayback = playback.reuseExistingSession,
+        connectToPlaybackService = !isAudioSession,
         modifier = modifier,
       )
     }
@@ -496,12 +655,19 @@ fun SimpleMediaPlayerApp(
               targetUri = clickedFile.uri,
               fallbackIndex = fallbackIdx,
             )
-          activePlayback =
-            ActivePlayback(
+          if (playlist.firstOrNull()?.isAudio == true) {
+            startAudioPlayback(
               playlist = playlist,
               startIndex = startIndex,
               fromOtherTab = true,
             )
+          } else {
+            startVideoPlayback(
+              playlist = playlist,
+              startIndex = startIndex,
+              fromOtherTab = true,
+            )
+          }
         }
       },
       onVideoClick = { video ->
@@ -520,7 +686,11 @@ fun SimpleMediaPlayerApp(
               targetUri = video.contentUri,
               fallbackIndex = fallbackIdx,
             )
-          activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
+          startVideoPlayback(
+            playlist = playlist,
+            startIndex = startIndex,
+            fromOtherTab = false,
+          )
         }
       },
       onTrackClick = { track ->
@@ -539,9 +709,58 @@ fun SimpleMediaPlayerApp(
               targetUri = track.contentUri,
               fallbackIndex = fallbackIdx,
             )
-          activePlayback = ActivePlayback(playlist = playlist, startIndex = startIndex)
+          startAudioPlayback(
+            playlist = playlist,
+            startIndex = startIndex,
+            fromOtherTab = false,
+          )
         }
       },
+      miniPlayerTitle = backgroundAudioSession?.currentItem?.displayName,
+      miniPlayerIsPlaying = backgroundAudioSession?.isPlaying == true,
+      miniPlayerCanSkipNext = (backgroundAudioSession?.playlist?.size ?: 0) > 1,
+      onMiniPlayerClick = {
+        val session = backgroundAudioSession
+        if (session != null) {
+          activePlayback =
+            ActivePlayback(
+              playlist = session.playlist,
+              startIndex = session.currentIndex.coerceIn(0, (session.playlist.size - 1).coerceAtLeast(0)),
+              fromOtherTab = session.fromOtherTab,
+              reuseExistingSession = true,
+            )
+        }
+      },
+      onMiniPlayerPlayPause = {
+        val session = backgroundAudioSession
+        val player = activeAudioPlayer
+        if (session != null && player != null) {
+          if (player.isPlaying) {
+            player.pause()
+            backgroundAudioSession = session.copy(isPlaying = false)
+          } else {
+            player.play()
+            backgroundAudioSession = session.copy(isPlaying = true)
+          }
+        }
+      },
+      onMiniPlayerNext = {
+        val session = backgroundAudioSession
+        val player = activeAudioPlayer
+        if (session != null && player != null && session.playlist.size > 1) {
+          val nextIndex =
+            if (player.hasNextMediaItem()) {
+              player.seekToNextMediaItem()
+              (session.currentIndex + 1).coerceAtMost(session.playlist.lastIndex)
+            } else {
+              val target = (session.currentIndex + 1) % session.playlist.size
+              player.seekTo(target, 0L)
+              target
+            }
+          backgroundAudioSession = session.copy(currentIndex = nextIndex)
+        }
+      },
+      onMiniPlayerClose = { stopBackgroundAudioSession() },
       onOpenVideoFolder = { folder -> libraryViewModel.openVideoFolder(folder.id) },
       onCloseVideoFolder = { libraryViewModel.closeVideoFolder() },
       onOpenMusicFolder = { folder -> libraryViewModel.openMusicFolder(folder.id) },
@@ -595,6 +814,13 @@ fun SimpleMediaPlayerContent(
   onCloseMusicFolder: () -> Unit = {},
   onOpenMusicFolders: () -> Unit = {},
   onClearMusicFolderFilter: () -> Unit = {},
+  miniPlayerTitle: String? = null,
+  miniPlayerIsPlaying: Boolean = false,
+  miniPlayerCanSkipNext: Boolean = false,
+  onMiniPlayerClick: () -> Unit = {},
+  onMiniPlayerPlayPause: () -> Unit = {},
+  onMiniPlayerNext: () -> Unit = {},
+  onMiniPlayerClose: () -> Unit = {},
 ) {
   val selectedVideoFolder = uiState.selectedVideoFolder
   val selectedMusicFolder = uiState.selectedMusicFolder
@@ -722,38 +948,51 @@ fun SimpleMediaPlayerContent(
       )
     },
     bottomBar = {
-      NavigationBar(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 0.dp,
-      ) {
-        MediaTab.entries.forEach { tab ->
-          val isSelected = selectedTab == tab
-          val label = stringResource(tab.labelRes)
-          NavigationBarItem(
-            selected = isSelected,
-            onClick = { onSelectTab(tab) },
-            icon = {
-              Icon(
-                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
-                contentDescription = null,
-              )
-            },
-            label = {
-              Text(
-                text = label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            },
-            colors =
-              NavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
-                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-              ),
+      Column(modifier = Modifier.fillMaxWidth()) {
+        if (!miniPlayerTitle.isNullOrBlank()) {
+          AudioMiniPlayerBar(
+            title = miniPlayerTitle,
+            isPlaying = miniPlayerIsPlaying,
+            canSkipNext = miniPlayerCanSkipNext,
+            onClick = onMiniPlayerClick,
+            onPlayPauseClick = onMiniPlayerPlayPause,
+            onNextClick = onMiniPlayerNext,
+            onCloseClick = onMiniPlayerClose,
           )
+        }
+        NavigationBar(
+          containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+          tonalElevation = 0.dp,
+        ) {
+          MediaTab.entries.forEach { tab ->
+            val isSelected = selectedTab == tab
+            val label = stringResource(tab.labelRes)
+            NavigationBarItem(
+              selected = isSelected,
+              onClick = { onSelectTab(tab) },
+              icon = {
+                Icon(
+                  imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                  contentDescription = null,
+                )
+              },
+              label = {
+                Text(
+                  text = label,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+              colors =
+                NavigationBarItemDefaults.colors(
+                  selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                  selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                  indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                  unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                  unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+            )
+          }
         }
       }
     },
@@ -814,6 +1053,129 @@ fun SimpleMediaPlayerContent(
               onFileClick = onOtherFileClick,
             )
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AudioMiniPlayerBar(
+  title: String,
+  isPlaying: Boolean,
+  canSkipNext: Boolean,
+  onClick: () -> Unit,
+  onPlayPauseClick: () -> Unit,
+  onNextClick: () -> Unit,
+  onCloseClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 6.dp)
+        .testTag("audio_mini_player")
+        .clickable(onClick = onClick),
+    shape = RoundedCornerShape(20.dp),
+    color = Color(0xFF10141E).copy(alpha = 0.78f),
+    border =
+      BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+          colors =
+            listOf(
+              Color.White.copy(alpha = 0.42f),
+              Color.White.copy(alpha = 0.08f),
+              Color.White.copy(alpha = 0.24f),
+            )
+        ),
+      ),
+    shadowElevation = 6.dp,
+  ) {
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .background(Color.White.copy(alpha = 0.10f))
+          .padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        modifier = Modifier.size(40.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Color.White.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = null,
+            tint = Color(0xFF67E8F9),
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(12.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = title,
+          style = MaterialTheme.typography.titleSmall,
+          color = Color.White,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text =
+            stringResource(
+              if (isPlaying) R.string.mini_player_playing else R.string.mini_player_paused
+            ),
+          style = MaterialTheme.typography.bodySmall,
+          color = Color.White.copy(alpha = 0.72f),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Spacer(modifier = Modifier.width(6.dp))
+      Surface(
+        onClick = onPlayPauseClick,
+        shape = CircleShape,
+        color = Color.White.copy(alpha = 0.16f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f)),
+        modifier = Modifier.size(36.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+            contentDescription =
+              stringResource(
+                if (isPlaying) R.string.player_action_pause else R.string.player_action_play
+              ),
+            tint = Color.White,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+      }
+      IconButton(
+        onClick = onNextClick,
+        enabled = canSkipNext,
+        modifier = Modifier.size(36.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.SkipNext,
+          contentDescription = stringResource(R.string.player_action_next),
+          tint = if (canSkipNext) Color.White else Color.White.copy(alpha = 0.36f),
+          modifier = Modifier.size(20.dp),
+        )
+      }
+      IconButton(
+        onClick = onCloseClick,
+        modifier = Modifier.size(36.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Close,
+          contentDescription = stringResource(R.string.mini_player_close),
+          tint = Color.White.copy(alpha = 0.78f),
+          modifier = Modifier.size(18.dp),
+        )
       }
     }
   }

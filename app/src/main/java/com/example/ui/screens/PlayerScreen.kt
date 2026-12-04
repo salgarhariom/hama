@@ -1,16 +1,29 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
+import android.os.Build
 import android.provider.Settings
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -53,6 +66,7 @@ import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
@@ -80,6 +94,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -100,6 +116,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -107,19 +124,26 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.media.MediaFormatting
 import com.example.permissions.findActivity
 import com.example.player.GestureDragMode
 import com.example.player.PlayableItem
+import com.example.player.PlaybackService
 import com.example.player.PlayerGestureUtils
 import com.example.player.PlayerResizeMode
 import com.example.player.TapZone
 import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
+import com.example.player.formatAudioCardSubtitle
 import com.example.player.inferFormatLabel
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -143,12 +167,15 @@ fun PlayerScreen(
   onBack: () -> Unit,
   modifier: Modifier = Modifier,
   playerOverride: Player? = null,
+  reuseExistingPlayback: Boolean = false,
+  connectToPlaybackService: Boolean = true,
 ) {
   val context = LocalContext.current
   val activity = remember(context) { context.findActivity() }
   val lifecycleOwner = LocalLifecycleOwner.current
   val configuration = LocalConfiguration.current
   val isInspectionMode = LocalInspectionMode.current
+  val hasActivityResultRegistry = LocalActivityResultRegistryOwner.current != null
 
   val initialWindowBrightness =
     remember(activity) { activity?.window?.attributes?.screenBrightness ?: -1f }
@@ -189,6 +216,7 @@ fun PlayerScreen(
   var savedPositionMs by
     rememberSaveable(safeStartIndex, playlist.size, playlistSignature) { mutableLongStateOf(0L) }
   var hasPlaybackError by remember(playlist, safeStartIndex) { mutableStateOf(false) }
+  var hasVideoFrames by remember(playlist, safeStartIndex) { mutableStateOf(false) }
   var isVideoPlaybackActive by remember { mutableStateOf(false) }
   var isPlaying by remember { mutableStateOf(false) }
   var currentPositionMs by remember { mutableLongStateOf(0L) }
@@ -249,30 +277,89 @@ fun PlayerScreen(
     seekFeedbackToken++
   }
 
+  val isAudioPlaylist = playlist[safeStartIndex].isAudio
+
+  if (!isInspectionMode &&
+    hasActivityResultRegistry &&
+    isAudioPlaylist &&
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+  ) {
+    val notificationPermissionLauncher =
+      rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+      ) { _ -> }
+    LaunchedEffect(playlistSignature) {
+      if (ContextCompat.checkSelfPermission(
+          context,
+          Manifest.permission.POST_NOTIFICATIONS,
+        ) != PackageManager.PERMISSION_GRANTED
+      ) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
+    }
+  }
+
   val ownedExoPlayer =
-    if (!isInspectionMode && playerOverride == null) {
+    if (!isInspectionMode && playerOverride == null && !isAudioPlaylist) {
       remember(context) { ExoPlayer.Builder(context).build() }
     } else {
       null
     }
-  val activePlayer: Player? = playerOverride ?: ownedExoPlayer
+
+  var ownedMediaController by remember { mutableStateOf<MediaController?>(null) }
+  if (!isInspectionMode &&
+    playerOverride == null &&
+    isAudioPlaylist &&
+    connectToPlaybackService
+  ) {
+    DisposableEffect(context) {
+      val sessionToken =
+        SessionToken(context, ComponentName(context, PlaybackService::class.java))
+      val controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
+      controllerFuture.addListener(
+        {
+          runCatching { controllerFuture.get() }.getOrNull()?.let { controller ->
+            ownedMediaController = controller
+          }
+        },
+        ContextCompat.getMainExecutor(context),
+      )
+      onDispose {
+        ownedMediaController = null
+        MediaController.releaseFuture(controllerFuture)
+      }
+    }
+  }
+
+  val activePlayer: Player? =
+    playerOverride ?: if (isAudioPlaylist) ownedMediaController else ownedExoPlayer
 
   if (activePlayer != null) {
-    LaunchedEffect(activePlayer, playlist, safeStartIndex) {
-      val mediaItems = playlist.map { buildExoMediaItem(it) }
-      val targetIndex =
-        if (!hasInitializedPlayback) safeStartIndex else currentIndex.coerceIn(0, mediaItems.lastIndex)
-      val targetPosMs = if (!hasInitializedPlayback) 0L else savedPositionMs.coerceAtLeast(0L)
-      hasPlaybackError = false
-      currentIndex = targetIndex
-      activePlayer.setMediaItems(mediaItems, targetIndex, targetPosMs)
-      activePlayer.seekToDefaultPosition(targetIndex)
-      if (targetPosMs > 0L) {
-        activePlayer.seekTo(targetIndex, targetPosMs)
+    LaunchedEffect(activePlayer, playlist, safeStartIndex, reuseExistingPlayback) {
+      val shouldReuseExisting = reuseExistingPlayback && !hasInitializedPlayback
+      if (shouldReuseExisting) {
+        val liveIndex = activePlayer.currentMediaItemIndex
+        if (activePlayer.mediaItemCount > 0 && liveIndex in playlist.indices) {
+          currentIndex = liveIndex
+        }
+        hasPlaybackError = false
+        hasInitializedPlayback = true
+      } else {
+        val mediaItems = playlist.map { buildExoMediaItem(it) }
+        val targetIndex =
+          if (!hasInitializedPlayback) safeStartIndex else currentIndex.coerceIn(0, mediaItems.lastIndex)
+        val targetPosMs = if (!hasInitializedPlayback) 0L else savedPositionMs.coerceAtLeast(0L)
+        hasPlaybackError = false
+        currentIndex = targetIndex
+        activePlayer.setMediaItems(mediaItems, targetIndex, targetPosMs)
+        activePlayer.seekToDefaultPosition(targetIndex)
+        if (targetPosMs > 0L) {
+          activePlayer.seekTo(targetIndex, targetPosMs)
+        }
+        activePlayer.prepare()
+        activePlayer.playWhenReady = true
+        hasInitializedPlayback = true
       }
-      activePlayer.prepare()
-      activePlayer.playWhenReady = true
-      hasInitializedPlayback = true
     }
 
     DisposableEffect(activePlayer, playlist) {
@@ -300,7 +387,24 @@ fun PlayerScreen(
               currentIndex = idx
             }
             hasPlaybackError = false
+            val size = activePlayer.videoSize
+            hasVideoFrames = size.width > 0 && size.height > 0
             syncPlayerState()
+          }
+
+          override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+              hasVideoFrames = true
+            }
+          }
+
+          override fun onTracksChanged(tracks: Tracks) {
+            val hasSelectedVideoTrack =
+              tracks.groups.any { group ->
+                group.type == C.TRACK_TYPE_VIDEO && group.isSelected
+              }
+            val size = activePlayer.videoSize
+            hasVideoFrames = hasSelectedVideoTrack && size.width > 0 && size.height > 0
           }
 
           override fun onPlaybackStateChanged(playbackState: Int) {
@@ -327,10 +431,16 @@ fun PlayerScreen(
                 currentIndex = idx
               }
             }
+            val size = player.videoSize
+            if (size.width > 0 && size.height > 0) {
+              hasVideoFrames = true
+            }
             syncPlayerState()
           }
         }
       activePlayer.addListener(listener)
+      val initialVideoSize = activePlayer.videoSize
+      hasVideoFrames = initialVideoSize.width > 0 && initialVideoSize.height > 0
       syncPlayerState()
       onDispose {
         savedPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
@@ -352,9 +462,11 @@ fun PlayerScreen(
       }
     }
 
-    DisposableEffect(lifecycleOwner, activePlayer) {
+    DisposableEffect(lifecycleOwner, activePlayer, currentItem.isAudio) {
       val observer = LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_PAUSE) {
+        if (!currentItem.isAudio &&
+          (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)
+        ) {
           savedPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
           activePlayer.pause()
           isVideoPlaybackActive = false
@@ -440,11 +552,66 @@ fun PlayerScreen(
       modifier
         .fillMaxSize()
         .background(
-          if (currentItem.isAudio || hasPlaybackError) MaterialTheme.colorScheme.background
-          else Color.Black
+          when {
+            currentItem.isAudio && !hasPlaybackError -> Color(0xFF0A0F1F)
+            hasPlaybackError -> MaterialTheme.colorScheme.background
+            else -> Color.Black
+          }
         )
   ) {
-    if (activePlayer != null) {
+    if (currentItem.isAudio && !hasPlaybackError) {
+      Box(
+        modifier = Modifier.fillMaxSize().testTag("audio_liquid_backdrop"),
+      ) {
+        AnimatedLiquidMeshBackdrop(
+          modifier =
+            Modifier.fillMaxSize().then(
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(20.dp)
+              else Modifier
+            )
+        )
+        if (activePlayer != null) {
+          AndroidView(
+            factory = { ctx ->
+              PlayerView(ctx).apply {
+                layoutParams =
+                  ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                  )
+                useController = false
+                this.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                setShutterBackgroundColor(AndroidColor.TRANSPARENT)
+                setBackgroundColor(AndroidColor.TRANSPARENT)
+                player = activePlayer
+              }
+            },
+            update = { playerView ->
+              if (playerView.player !== activePlayer) {
+                playerView.player = activePlayer
+              }
+              playerView.useController = false
+              playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+              playerView.keepScreenOn = false
+              playerView.setShutterBackgroundColor(AndroidColor.TRANSPARENT)
+              playerView.setBackgroundColor(AndroidColor.TRANSPARENT)
+            },
+            modifier =
+              Modifier.fillMaxSize()
+                .testTag("audio_video_behind_glass")
+                .alpha(if (hasVideoFrames) 1f else 0f),
+          )
+        }
+        if (hasVideoFrames) {
+          Box(
+            modifier =
+              Modifier.fillMaxSize()
+                .testTag("audio_video_scrim")
+                .background(Color.Black.copy(alpha = 0.28f))
+          )
+        }
+      }
+    } else if (activePlayer != null) {
       AndroidView(
         factory = { ctx ->
           PlayerView(ctx).apply {
@@ -488,6 +655,7 @@ fun PlayerScreen(
         trackNumber = currentIndex + 1,
         totalTracks = playlist.size,
         onBack = handleExit,
+        isGlassStyle = false,
         modifier = Modifier.align(Alignment.TopCenter),
       )
       return@Box
@@ -827,11 +995,55 @@ fun PlayerScreen(
     }
 
     if (currentItem.isAudio) {
-      AudioArtworkOverlay(
+      AudioLiquidGlassCard(
         displayName = currentItem.displayName,
+        subtitle =
+          formatAudioCardSubtitle(
+            artist = currentItem.artist,
+            formatLabel = inferFormatLabel(currentItem),
+          ),
         trackPosition = currentIndex + 1,
         totalTracks = playlist.size,
-        modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 148.dp),
+        positionMs =
+          if (isSeeking) seekingPositionMs else currentPositionMs,
+        bufferedPositionMs = bufferedPositionMs,
+        durationMs = durationMs,
+        isPlaying = isPlaying,
+        canSkip = playlist.size > 1,
+        onSeekChanged = { newPosMs ->
+          isSeeking = true
+          seekingPositionMs = newPosMs
+        },
+        onSeekFinished = {
+          activePlayer?.seekTo(seekingPositionMs)
+          currentPositionMs = seekingPositionMs
+          isSeeking = false
+        },
+        onPreviousClick = {
+          val player = activePlayer ?: return@AudioLiquidGlassCard
+          if (player.hasPreviousMediaItem()) {
+            player.seekToPreviousMediaItem()
+          } else if (currentIndex > 0) {
+            player.seekTo(currentIndex - 1, 0L)
+          }
+        },
+        onPlayPauseClick = {
+          val player = activePlayer ?: return@AudioLiquidGlassCard
+          if (player.isPlaying) {
+            player.pause()
+          } else {
+            player.play()
+          }
+        },
+        onNextClick = {
+          val player = activePlayer ?: return@AudioLiquidGlassCard
+          if (player.hasNextMediaItem()) {
+            player.seekToNextMediaItem()
+          } else if (currentIndex < playlist.lastIndex) {
+            player.seekTo(currentIndex + 1, 0L)
+          }
+        },
+        modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 12.dp),
       )
     }
 
@@ -919,12 +1131,13 @@ fun PlayerScreen(
         trackNumber = currentIndex + 1,
         totalTracks = playlist.size,
         onBack = handleExit,
+        isGlassStyle = currentItem.isAudio,
       )
     }
 
-    // Bottom VLC controls bar
+    // Bottom VLC controls bar (video mode only; audio mode uses controls inside the Liquid Glass card)
     AnimatedVisibility(
-      visible = showOverlayControls,
+      visible = showOverlayControls && !currentItem.isAudio,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier.align(Alignment.BottomCenter),
@@ -939,7 +1152,7 @@ fun PlayerScreen(
         bufferedPositionMs = bufferedPositionMs,
         durationMs = durationMs,
         isPlaying = isPlaying,
-        isAudio = currentItem.isAudio,
+        isAudio = false,
         canSkip = playlist.size > 1,
         onControlsInteracted = bumpControlsTimer,
         onSeekChanged = { newPosMs ->
@@ -1608,66 +1821,110 @@ private fun PlayerTopOverlay(
   totalTracks: Int,
   onBack: () -> Unit,
   modifier: Modifier = Modifier,
+  isGlassStyle: Boolean = false,
 ) {
+  val pillBorder =
+    if (isGlassStyle) {
+      BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+          listOf(
+            Color.White.copy(alpha = 0.42f),
+            Color.White.copy(alpha = 0.08f),
+            Color.White.copy(alpha = 0.24f),
+          )
+        ),
+      )
+    } else {
+      BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+    }
+  val pillColor =
+    if (isGlassStyle) Color(0xFF10141E).copy(alpha = 0.45f) else Color.Black.copy(alpha = 0.45f)
+
   Row(
     modifier =
       modifier
         .fillMaxWidth()
-        .background(
-          Brush.verticalGradient(
-            colors =
-              listOf(
-                Color.Black.copy(alpha = 0.80f),
-                Color.Black.copy(alpha = 0.36f),
-                Color.Transparent,
+        .then(
+          if (isGlassStyle) {
+            Modifier
+          } else {
+            Modifier.background(
+              Brush.verticalGradient(
+                colors =
+                  listOf(
+                    Color.Black.copy(alpha = 0.80f),
+                    Color.Black.copy(alpha = 0.36f),
+                    Color.Transparent,
+                  )
               )
-          )
+            )
+          }
         )
         .statusBarsPadding()
         .padding(horizontal = 14.dp, vertical = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    GlassPlayerIconButton(
-      onClick = onBack,
-      contentDescription = stringResource(R.string.action_back),
-      icon = Icons.AutoMirrored.Rounded.ArrowBack,
-    )
+    if (isGlassStyle) {
+      LiquidGlassIconButton(
+        onClick = onBack,
+        contentDescription = stringResource(R.string.action_back),
+        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+        buttonSize = 42.dp,
+      )
+    } else {
+      GlassPlayerIconButton(
+        onClick = onBack,
+        contentDescription = stringResource(R.string.action_back),
+        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+      )
+    }
 
     Spacer(modifier = Modifier.width(10.dp))
 
     Surface(
       shape = RoundedCornerShape(20.dp),
-      color = Color.Black.copy(alpha = 0.45f),
-      border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+      color = pillColor,
+      border = pillBorder,
       modifier = Modifier.weight(1f),
     ) {
-      Text(
-        text = displayName,
-        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-        color = Color.White,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-      )
+      Box(
+        modifier =
+          if (isGlassStyle) Modifier.background(Color.White.copy(alpha = 0.12f)) else Modifier
+      ) {
+        Text(
+          text = displayName,
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+          color = Color.White,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+        )
+      }
     }
 
     if (totalTracks > 1) {
       Spacer(modifier = Modifier.width(8.dp))
       Surface(
         shape = RoundedCornerShape(20.dp),
-        color = Color.Black.copy(alpha = 0.45f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        color = pillColor,
+        border = pillBorder,
       ) {
-        Text(
-          text = stringResource(R.string.player_track_counter, trackNumber, totalTracks),
-          style =
-            MaterialTheme.typography.labelMedium.copy(
-              fontFamily = FontFamily.Monospace,
-              fontFeatureSettings = "tnum",
-            ),
-          color = Color.White.copy(alpha = 0.90f),
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-        )
+        Box(
+          modifier =
+            if (isGlassStyle) Modifier.background(Color.White.copy(alpha = 0.12f)) else Modifier
+        ) {
+          Text(
+            text = stringResource(R.string.player_track_counter, trackNumber, totalTracks),
+            style =
+              MaterialTheme.typography.labelMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum",
+              ),
+            color = Color.White.copy(alpha = 0.90f),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+          )
+        }
       }
     }
   }
@@ -1752,68 +2009,404 @@ private fun PlaybackErrorOverlay(
 }
 
 @Composable
-private fun AudioArtworkOverlay(
+private fun AnimatedLiquidMeshBackdrop(modifier: Modifier = Modifier) {
+  val transition = rememberInfiniteTransition(label = "liquid_mesh_backdrop")
+  val driftX by
+    transition.animateFloat(
+      initialValue = 0.15f,
+      targetValue = 0.85f,
+      animationSpec =
+        infiniteRepeatable(
+          animation = tween(durationMillis = 12_000, easing = LinearEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "driftX",
+    )
+  val driftY by
+    transition.animateFloat(
+      initialValue = 0.20f,
+      targetValue = 0.80f,
+      animationSpec =
+        infiniteRepeatable(
+          animation = tween(durationMillis = 9_500, easing = LinearEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "driftY",
+    )
+  val orbitPhase by
+    transition.animateFloat(
+      initialValue = 0f,
+      targetValue = 1f,
+      animationSpec =
+        infiniteRepeatable(
+          animation = tween(durationMillis = 15_000, easing = LinearEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "orbitPhase",
+    )
+
+  Canvas(modifier = modifier.background(Color(0xFF0A0F1F))) {
+    val w = size.width
+    val h = size.height
+    val radiusMain = maxOf(w, h) * 0.72f
+
+    // Cyan aura
+    drawCircle(
+      brush =
+        Brush.radialGradient(
+          colors = listOf(Color(0xFF06B6D4).copy(alpha = 0.48f), Color.Transparent),
+          center = Offset(w * driftX, h * (0.25f + 0.18f * orbitPhase)),
+          radius = radiusMain,
+        ),
+      radius = radiusMain,
+      center = Offset(w * driftX, h * (0.25f + 0.18f * orbitPhase)),
+    )
+
+    // Deep violet aura
+    drawCircle(
+      brush =
+        Brush.radialGradient(
+          colors = listOf(Color(0xFF7C3AED).copy(alpha = 0.52f), Color.Transparent),
+          center = Offset(w * (1f - driftX * 0.75f), h * driftY),
+          radius = radiusMain * 0.92f,
+        ),
+      radius = radiusMain * 0.92f,
+      center = Offset(w * (1f - driftX * 0.75f), h * driftY),
+    )
+
+    // Warm amber highlight
+    drawCircle(
+      brush =
+        Brush.radialGradient(
+          colors = listOf(Color(0xFFF59E0B).copy(alpha = 0.36f), Color.Transparent),
+          center = Offset(w * (0.22f + 0.55f * orbitPhase), h * (0.82f - 0.24f * driftY)),
+          radius = radiusMain * 0.78f,
+        ),
+      radius = radiusMain * 0.78f,
+      center = Offset(w * (0.22f + 0.55f * orbitPhase), h * (0.82f - 0.24f * driftY)),
+    )
+  }
+}
+
+@Composable
+private fun LiquidGlassIconButton(
+  onClick: () -> Unit,
+  contentDescription: String,
+  icon: ImageVector,
+  modifier: Modifier = Modifier,
+  enabled: Boolean = true,
+  buttonSize: Dp = 44.dp,
+  iconSize: Dp = 22.dp,
+) {
+  Surface(
+    onClick = onClick,
+    enabled = enabled,
+    shape = CircleShape,
+    color = Color(0xFF10141E).copy(alpha = if (enabled) 0.45f else 0.26f),
+    border =
+      BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+          listOf(
+            Color.White.copy(alpha = if (enabled) 0.45f else 0.16f),
+            Color.White.copy(alpha = 0.08f),
+            Color.White.copy(alpha = if (enabled) 0.25f else 0.10f),
+          )
+        ),
+      ),
+    modifier = modifier.size(buttonSize),
+  ) {
+    Box(
+      modifier =
+        Modifier.fillMaxSize()
+          .background(Color.White.copy(alpha = if (enabled) 0.12f else 0.05f)),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = if (enabled) Color.White else Color.White.copy(alpha = 0.38f),
+        modifier = Modifier.size(iconSize),
+      )
+    }
+  }
+}
+
+@Composable
+private fun AudioLiquidGlassCard(
   displayName: String,
+  subtitle: String?,
   trackPosition: Int,
   totalTracks: Int,
+  positionMs: Long,
+  bufferedPositionMs: Long,
+  durationMs: Long,
+  isPlaying: Boolean,
+  canSkip: Boolean,
+  onSeekChanged: (Long) -> Unit,
+  onSeekFinished: () -> Unit,
+  onPreviousClick: () -> Unit,
+  onPlayPauseClick: () -> Unit,
+  onNextClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  Box(
-    modifier = modifier.padding(horizontal = 24.dp),
-    contentAlignment = Alignment.Center,
-  ) {
-    Surface(
-      modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp),
-      shape = RoundedCornerShape(28.dp),
-      color = MaterialTheme.colorScheme.surfaceContainer,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  val safeDurationMs = durationMs.coerceAtLeast(0L)
+  val clampedPosMs =
+    if (safeDurationMs > 0L) positionMs.coerceIn(0L, safeDurationMs) else positionMs.coerceAtLeast(0L)
+  var showRemainingTime by rememberSaveable { mutableStateOf(true) }
+
+  val glassBorderBrush =
+    Brush.linearGradient(
+      colors =
+        listOf(
+          Color.White.copy(alpha = 0.45f),
+          Color.White.copy(alpha = 0.08f),
+          Color.White.copy(alpha = 0.25f),
+        )
+    )
+
+  BoxWithConstraints(modifier = modifier.navigationBarsPadding()) {
+    val viewportHeight = maxHeight
+    Box(
+      modifier =
+        Modifier.fillMaxSize()
+          .verticalScroll(rememberScrollState())
+          .heightIn(min = viewportHeight)
+          .padding(horizontal = 24.dp, vertical = 12.dp),
+      contentAlignment = Alignment.Center,
     ) {
-      Column(
-        modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+      Surface(
+        modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp).testTag("audio_liquid_glass_card"),
+        shape = RoundedCornerShape(28.dp),
+        color = Color(0xFF10141E).copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, glassBorderBrush),
       ) {
-        Surface(
-          modifier = Modifier.size(116.dp),
-          shape = RoundedCornerShape(28.dp),
-          color = MaterialTheme.colorScheme.primaryContainer,
+        Column(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(Color.White.copy(alpha = 0.12f))
+              .padding(horizontal = 22.dp, vertical = 20.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector = Icons.Rounded.MusicNote,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onPrimaryContainer,
-              modifier = Modifier.size(54.dp),
+          // Translucent waveform + badge pill
+          Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color.White.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = null,
+                tint = Color(0xFF67E8F9),
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = stringResource(R.string.player_audio_now_playing),
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.92f),
+              )
+            }
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          // Glowing frosted emblem
+          Surface(
+            modifier = Modifier.size(72.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xFF10141E).copy(alpha = 0.42f),
+            border = BorderStroke(1.dp, glassBorderBrush),
+          ) {
+            Box(
+              modifier =
+                Modifier.fillMaxSize()
+                  .background(
+                    Brush.radialGradient(
+                      colors =
+                        listOf(
+                          Color(0xFF22D3EE).copy(alpha = 0.28f),
+                          Color.White.copy(alpha = 0.08f),
+                        )
+                    )
+                  ),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(36.dp),
+              )
+            }
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          Text(
+            text = displayName,
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+
+          if (!subtitle.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = subtitle,
+              style = MaterialTheme.typography.bodyMedium,
+              color = Color.White.copy(alpha = 0.76f),
+              textAlign = TextAlign.Center,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
           }
-        }
 
-        Spacer(modifier = Modifier.height(22.dp))
+          if (totalTracks > 1) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = stringResource(R.string.player_track_counter, trackPosition, totalTracks),
+              style =
+                MaterialTheme.typography.labelMedium.copy(
+                  fontFamily = FontFamily.Monospace,
+                  fontFeatureSettings = "tnum",
+                ),
+              color = Color.White.copy(alpha = 0.68f),
+            )
+          }
 
-        Text(
-          text = stringResource(R.string.player_audio_now_playing),
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.primary,
-        )
+          Spacer(modifier = Modifier.height(14.dp))
 
-        Spacer(modifier = Modifier.height(6.dp))
+          // Slim MX-style seekbar with elapsed & tappable remaining/total time
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = MediaFormatting.formatDuration(clampedPosMs),
+              style =
+                MaterialTheme.typography.labelMedium.copy(
+                  fontFamily = FontFamily.Monospace,
+                  fontFeatureSettings = "tnum",
+                  fontWeight = FontWeight.Medium,
+                ),
+              color = Color.White,
+              modifier = Modifier.widthIn(min = 46.dp),
+            )
 
-        Text(
-          text = displayName,
-          style = MaterialTheme.typography.titleLarge,
-          color = MaterialTheme.colorScheme.onSurface,
-          textAlign = TextAlign.Center,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
-        )
+            SlimPlayerSeekBar(
+              positionMs = clampedPosMs,
+              bufferedPositionMs = bufferedPositionMs,
+              durationMs = safeDurationMs,
+              enabled = safeDurationMs > 0L,
+              onSeekChanged = onSeekChanged,
+              onSeekFinished = onSeekFinished,
+              modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+            )
 
-        if (totalTracks > 1) {
-          Spacer(modifier = Modifier.height(8.dp))
-          Text(
-            text = stringResource(R.string.player_track_counter, trackPosition, totalTracks),
-            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+            Text(
+              text =
+                if (showRemainingTime && safeDurationMs > 0L) {
+                  PlayerGestureUtils.formatRemainingDuration(clampedPosMs, safeDurationMs)
+                } else {
+                  MediaFormatting.formatDuration(safeDurationMs)
+                },
+              style =
+                MaterialTheme.typography.labelMedium.copy(
+                  fontFamily = FontFamily.Monospace,
+                  fontFeatureSettings = "tnum",
+                  fontWeight = FontWeight.Medium,
+                ),
+              color = Color.White.copy(alpha = 0.88f),
+              textAlign = TextAlign.End,
+              modifier =
+                Modifier.widthIn(min = 52.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .clickable(
+                    enabled = safeDurationMs > 0L,
+                    onClickLabel = stringResource(R.string.player_toggle_time_mode),
+                  ) {
+                    showRemainingTime = !showRemainingTime
+                  }
+                  .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          // Glass pill transport controls: Previous, glowing Play/Pause, Next
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            LiquidGlassIconButton(
+              onClick = onPreviousClick,
+              enabled = canSkip,
+              contentDescription = stringResource(R.string.player_action_previous),
+              icon = Icons.Rounded.SkipPrevious,
+              buttonSize = 44.dp,
+              iconSize = 22.dp,
+            )
+
+            Surface(
+              onClick = onPlayPauseClick,
+              shape = CircleShape,
+              color = Color.White.copy(alpha = 0.24f),
+              border =
+                BorderStroke(
+                  1.5.dp,
+                  Brush.linearGradient(
+                    listOf(
+                      Color.White.copy(alpha = 0.72f),
+                      Color(0xFF67E8F9).copy(alpha = 0.45f),
+                      Color.White.copy(alpha = 0.40f),
+                    )
+                  ),
+                ),
+              shadowElevation = 10.dp,
+              modifier = Modifier.size(54.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier.fillMaxSize()
+                    .background(
+                      Brush.radialGradient(
+                        colors =
+                          listOf(
+                            Color.White.copy(alpha = 0.34f),
+                            Color(0xFF06B6D4).copy(alpha = 0.22f),
+                          )
+                      )
+                    ),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                  contentDescription =
+                    stringResource(
+                      if (isPlaying) R.string.player_action_pause else R.string.player_action_play
+                    ),
+                  tint = Color.White,
+                  modifier = Modifier.size(28.dp),
+                )
+              }
+            }
+
+            LiquidGlassIconButton(
+              onClick = onNextClick,
+              enabled = canSkip,
+              contentDescription = stringResource(R.string.player_action_next),
+              icon = Icons.Rounded.SkipNext,
+              buttonSize = 44.dp,
+              iconSize = 22.dp,
+            )
+          }
         }
       }
     }

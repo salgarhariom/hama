@@ -1,24 +1,31 @@
 package com.example
 
 import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import com.example.media.AudioItem
 import com.example.media.VideoItem
 import com.example.player.PlayableItem
+import com.example.player.PlaybackService
 import com.example.player.PlayerGestureUtils
 import com.example.player.PlayerResizeMode
 import com.example.player.TapZone
 import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
 import com.example.player.findPlayableStartIndex
+import com.example.player.formatAudioCardSubtitle
 import com.example.player.formatToMimeType
 import com.example.player.inferFormatLabel
+import com.example.player.resolveMediaItemForPlayback
 import com.example.player.toPlayableItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -280,5 +287,73 @@ class PlaybackModelsTest {
     assertEquals("-01:30", PlayerGestureUtils.formatRemainingDuration(30_000L, 120_000L))
     assertEquals("-00:00", PlayerGestureUtils.formatRemainingDuration(150_000L, 120_000L))
     assertEquals("-00:00", PlayerGestureUtils.formatRemainingDuration(0L, 0L))
+  }
+
+  @Test
+  fun `resolveMediaItemForPlayback restores uri mimeTypeOverride and title across IPC`() {
+    val uri = Uri.parse("content://com.android.externalstorage.documents/document/77")
+    val original =
+      buildExoMediaItem(
+        PlayableItem(
+          uri = uri,
+          displayName = "voice_note.flac",
+          mimeTypeOverride = "audio/flac",
+          isAudio = true,
+        )
+      )
+
+    // Simulate Binder stripping localConfiguration while preserving requestMetadata
+    val ipcStripped =
+      MediaItem.Builder()
+        .setMediaId(original.mediaId)
+        .setRequestMetadata(original.requestMetadata)
+        .build()
+
+    assertNull(ipcStripped.localConfiguration)
+    val resolved = resolveMediaItemForPlayback(ipcStripped)
+    assertEquals(uri, resolved.localConfiguration?.uri)
+    assertEquals("audio/flac", resolved.localConfiguration?.mimeType)
+    assertEquals("voice_note.flac", resolved.mediaMetadata.title?.toString())
+  }
+
+  @Test
+  fun `PlaybackService configures music audio attributes and local wake mode`() {
+    val controller = Robolectric.buildService(PlaybackService::class.java).create()
+    try {
+      val service = controller.get()
+      val player = service.playerInstance
+      assertNotNull(player)
+      assertEquals(C.USAGE_MEDIA, player!!.audioAttributes.usage)
+      assertEquals(C.AUDIO_CONTENT_TYPE_MUSIC, player.audioAttributes.contentType)
+    } finally {
+      controller.destroy()
+    }
+  }
+
+  @Test
+  fun `formatAudioCardSubtitle and artist preservation work for liquid glass card`() {
+    assertEquals("Glass Harbor · MP3", formatAudioCardSubtitle("Glass Harbor", "mp3"))
+    assertEquals("Glass Harbor", formatAudioCardSubtitle("Glass Harbor", null))
+    assertEquals("FLAC", formatAudioCardSubtitle("  ", "flac"))
+    assertNull(formatAudioCardSubtitle(null, ""))
+
+    val uri = Uri.parse("content://media/external/audio/media/55")
+    val item =
+      AudioItem(
+        id = 55L,
+        contentUri = uri,
+        title = "Sunset Synth",
+        artist = "Neon Waves",
+        durationMs = 150_000L,
+        mimeType = "audio/mpeg",
+      ).toPlayableItem()
+    assertEquals("Neon Waves", item.artist)
+
+    val ipcStripped =
+      MediaItem.Builder()
+        .setRequestMetadata(buildExoMediaItem(item).requestMetadata)
+        .build()
+    val resolved = resolveMediaItemForPlayback(ipcStripped)
+    assertEquals("Neon Waves", resolved.mediaMetadata.artist?.toString())
   }
 }

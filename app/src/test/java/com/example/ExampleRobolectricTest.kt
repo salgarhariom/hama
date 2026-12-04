@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.core.app.ActivityScenario
@@ -62,6 +63,7 @@ import com.example.ui.theme.SimpleMediaPlayerTheme
 import java.io.File
 import java.io.FileOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -1598,6 +1600,405 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithText("Camera").assertIsDisplayed()
     } finally {
       devStore.resetToDefaults()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 12 audio does not pause on ON_STOP while video pauses on ON_STOP`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingAudioPlayer = ExoPlayer.Builder(context).build()
+    val underlyingVideoPlayer = ExoPlayer.Builder(context).build()
+    var audioPauseCount = 0
+    var videoPauseCount = 0
+
+    val audioPlayer =
+      object : ForwardingPlayer(underlyingAudioPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() {
+          audioPauseCount++
+        }
+      }
+
+    val videoPlayer =
+      object : ForwardingPlayer(underlyingVideoPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() {
+          videoPauseCount++
+        }
+      }
+
+    val lifecycleOwner =
+      object : LifecycleOwner {
+        val registry =
+          LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+        override val lifecycle: Lifecycle
+          get() = registry
+      }
+    var showVideo by mutableStateOf(false)
+
+    try {
+      composeTestRule.setContent {
+        CompositionLocalProvider(LocalLifecycleOwner provides lifecycleOwner) {
+          SimpleMediaPlayerTheme(darkTheme = true) {
+            if (!showVideo) {
+              PlayerScreen(
+                playlist =
+                  listOf(
+                    PlayableItem(
+                      uri = Uri.parse("content://media/external/audio/media/5"),
+                      displayName = "Night Horizon.mp3",
+                      mimeTypeOverride = "audio/mpeg",
+                      isAudio = true,
+                    )
+                  ),
+                startIndex = 0,
+                onBack = {},
+                playerOverride = audioPlayer,
+              )
+            } else {
+              PlayerScreen(
+                playlist =
+                  listOf(
+                    PlayableItem(
+                      uri = Uri.parse("content://media/external/video/media/6"),
+                      displayName = "Ocean Clip.mp4",
+                      mimeTypeOverride = "video/mp4",
+                      isAudio = false,
+                    )
+                  ),
+                startIndex = 0,
+                onBack = {},
+                playerOverride = videoPlayer,
+              )
+            }
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule.runOnUiThread {
+        lifecycleOwner.registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleOwner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+      }
+      composeTestRule.waitForIdle()
+      assertEquals(0, audioPauseCount)
+
+      composeTestRule.runOnUiThread {
+        lifecycleOwner.registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        showVideo = true
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.runOnUiThread {
+        lifecycleOwner.registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleOwner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+      }
+      composeTestRule.waitForIdle()
+      assertTrue(videoPauseCount >= 1)
+    } finally {
+      underlyingAudioPlayer.release()
+      underlyingVideoPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 12 background audio shows mini player bar with controls and reopens without restart`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val folderPrefs = SharedPrefsMusicFolderPrefsStore(context)
+    folderPrefs.saveSelectedFolders(emptySet())
+    folderPrefs.saveShowRecordingFolders(false)
+
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    var setMediaItemsCalls = 0
+    var fakeCurrentIndex = 0
+    var fakePlaying = false
+    var fakePlayCalls = 0
+    var fakePauseCalls = 0
+    var fakeStopCalls = 0
+
+    val persistentFakeAudioPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          setMediaItemsCalls++
+          fakeCurrentIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+          fakeCurrentIndex = mediaItemIndex
+        }
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+          fakeCurrentIndex = mediaItemIndex
+        }
+
+        override fun seekToNextMediaItem() {
+          fakeCurrentIndex += 1
+        }
+
+        override fun hasNextMediaItem(): Boolean = fakeCurrentIndex == 0
+
+        override fun prepare() = Unit
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+          fakePlaying = playWhenReady
+        }
+
+        override fun play() {
+          fakePlayCalls++
+          fakePlaying = true
+        }
+
+        override fun pause() {
+          fakePauseCalls++
+          fakePlaying = false
+        }
+
+        override fun stop() {
+          fakeStopCalls++
+          fakePlaying = false
+        }
+
+        override fun clearMediaItems() = Unit
+
+        override fun isPlaying(): Boolean = fakePlaying
+
+        override fun getCurrentMediaItemIndex(): Int = fakeCurrentIndex
+      }
+
+    val grantedStatus =
+      MediaPermissionStatus(
+        hasVideoPermission = true,
+        hasAudioPermission = true,
+        isPartialVideoOnly = false,
+        isAndroid13Plus = true,
+      )
+    val fakeRepository =
+      object : MediaRepository {
+        override suspend fun queryVideos(): List<VideoItem> = emptyList()
+
+        override suspend fun queryMusic(): List<AudioItem> =
+          listOf(
+            AudioItem(
+              id = 1L,
+              contentUri = Uri.parse("content://media/external/audio/media/1"),
+              title = "Neon Drive",
+              artist = "Synth Lab",
+              durationMs = 200_000L,
+              mimeType = "audio/mpeg",
+              bucketId = "b_synth",
+              bucketDisplayName = "Synthwave",
+              folderPath = "Music/Synthwave",
+            ),
+            AudioItem(
+              id = 2L,
+              contentUri = Uri.parse("content://media/external/audio/media/2"),
+              title = "Midnight Rain",
+              artist = "Synth Lab",
+              durationMs = 180_000L,
+              mimeType = "audio/mpeg",
+              bucketId = "b_synth",
+              bucketDisplayName = "Synthwave",
+              folderPath = "Music/Synthwave",
+            ),
+          )
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          SimpleMediaPlayerApp(
+            permissionStatusOverride = grantedStatus,
+            repositoryOverride = fakeRepository,
+            playerFactoryOverride = { persistentFakeAudioPlayer },
+            musicFolderPrefsStoreOverride = folderPrefs,
+          )
+        }
+      }
+
+      composeTestRule.onNodeWithText("Music").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Synthwave").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Neon Drive").performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(1, setMediaItemsCalls)
+      assertTrue(fakePlaying)
+      composeTestRule.onNodeWithText("Audio Playback").assertIsDisplayed()
+
+      // Back to Home shows mini-player bar
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("audio_mini_player").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Playing in background").assertIsDisplayed()
+
+      // Pause & Resume via mini-player controls
+      composeTestRule.onNodeWithContentDescription("Pause").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(1, fakePauseCalls)
+      assertFalse(fakePlaying)
+      composeTestRule.onNodeWithText("Paused").assertIsDisplayed()
+
+      composeTestRule.onNodeWithContentDescription("Play").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(1, fakePlayCalls)
+      assertTrue(fakePlaying)
+      composeTestRule.onNodeWithText("Playing in background").assertIsDisplayed()
+
+      // Tap mini-player Next advances track title to Midnight Rain inside the mini-player
+      composeTestRule.onNodeWithContentDescription("Next").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule
+        .onNode(
+          hasAnyAncestor(hasTestTag("audio_mini_player")) and hasText("Midnight Rain"),
+          useUnmergedTree = true,
+        )
+        .assertIsDisplayed()
+
+      // Tap mini-player body -> returns to PlayerScreen without re-calling setMediaItems
+      composeTestRule.onNodeWithTag("audio_mini_player").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Audio Playback").assertIsDisplayed()
+      assertEquals(1, setMediaItemsCalls)
+
+      // Back to Home -> close mini-player stops audio and hides mini-player
+      composeTestRule.onNodeWithContentDescription("Back").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithContentDescription("Close mini player").performClick()
+      composeTestRule.waitForIdle()
+
+      assertTrue(fakeStopCalls >= 1)
+      composeTestRule.onNodeWithTag("audio_mini_player").assertDoesNotExist()
+    } finally {
+      underlyingPlayer.release()
+      folderPrefs.saveSelectedFolders(emptySet())
+      folderPrefs.saveShowRecordingFolders(false)
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 13 liquid glass audio card shows seekbar transport controls and video-behind-glass scrim`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    val listeners = mutableListOf<Player.Listener>()
+    var fakeNextClicks = 0
+    val testAudioPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun addListener(listener: Player.Listener) {
+          super.addListener(listener)
+          listeners.add(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+          super.removeListener(listener)
+          listeners.remove(listener)
+        }
+
+        override fun setMediaItems(
+          mediaItems: MutableList<androidx.media3.common.MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) = Unit
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+
+        override fun getDuration(): Long = 120_000L
+
+        override fun getCurrentPosition(): Long = 30_000L
+
+        override fun hasNextMediaItem(): Boolean = true
+
+        override fun seekToNextMediaItem() {
+          fakeNextClicks++
+        }
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          PlayerScreen(
+            playlist =
+              listOf(
+                PlayableItem(
+                  uri = Uri.parse("content://media/external/audio/media/21"),
+                  displayName = "Midnight Skyline",
+                  mimeTypeOverride = "audio/mpeg",
+                  isAudio = true,
+                  artist = "Glass Harbor",
+                ),
+                PlayableItem(
+                  uri = Uri.parse("content://media/external/audio/media/22"),
+                  displayName = "Dawn Echoes",
+                  mimeTypeOverride = "audio/flac",
+                  isAudio = true,
+                  artist = "Glass Harbor",
+                ),
+              ),
+            startIndex = 0,
+            onBack = {},
+            playerOverride = testAudioPlayer,
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Liquid backdrop + Liquid Glass card + badge + artist/format subtitle
+      composeTestRule.onNodeWithTag("audio_liquid_backdrop").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("audio_liquid_glass_card").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Audio Playback").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Glass Harbor · MP3").assertIsDisplayed()
+
+      // Seekbar elapsed & remaining time toggle inside Liquid Glass card
+      composeTestRule.onNodeWithText("00:30").assertIsDisplayed()
+      composeTestRule.onNodeWithText("-01:30").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("02:00").assertIsDisplayed()
+
+      // Glass transport controls inside card
+      composeTestRule.onNodeWithContentDescription("Previous").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Play").assertIsDisplayed()
+      composeTestRule.onNodeWithContentDescription("Next").performClick()
+      assertEquals(1, fakeNextClicks)
+
+      // Pure audio has no video scrim yet; when video frames arrive, dark scrim appears behind glass
+      composeTestRule.onNodeWithTag("audio_video_scrim").assertDoesNotExist()
+      composeTestRule.runOnUiThread {
+        listeners.toList().forEach { it.onVideoSizeChanged(VideoSize(1280, 720)) }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("audio_video_scrim").assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
     }
   }
 }

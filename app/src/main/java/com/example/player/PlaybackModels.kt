@@ -1,18 +1,195 @@
 package com.example.player
 
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import androidx.annotation.StringRes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import com.example.R
 import com.example.media.AudioItem
 import com.example.media.VideoItem
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val MEDIA_EXTRA_MIME_TYPE = "com.example.player.EXTRA_MIME_TYPE"
 private const val MEDIA_EXTRA_DISPLAY_NAME = "com.example.player.EXTRA_DISPLAY_NAME"
 private const val MEDIA_EXTRA_ARTIST = "com.example.player.EXTRA_ARTIST"
 const val MEDIA_METADATA_EXTRA_MIME_TYPE = "mime_type"
+const val DEFAULT_MEDIA_ARTIST = "Hama Player"
+
+enum class AudioPlaybackMode(
+  val repeatMode: Int,
+  val shuffleModeEnabled: Boolean,
+  @get:StringRes val labelRes: Int,
+) {
+  SERIES(
+    repeatMode = Player.REPEAT_MODE_OFF,
+    shuffleModeEnabled = false,
+    labelRes = R.string.player_mode_series,
+  ),
+  LOOP_ALL(
+    repeatMode = Player.REPEAT_MODE_ALL,
+    shuffleModeEnabled = false,
+    labelRes = R.string.player_mode_loop_all,
+  ),
+  LOOP_ONE(
+    repeatMode = Player.REPEAT_MODE_ONE,
+    shuffleModeEnabled = false,
+    labelRes = R.string.player_mode_loop_one,
+  ),
+  SHUFFLE(
+    repeatMode = Player.REPEAT_MODE_ALL,
+    shuffleModeEnabled = true,
+    labelRes = R.string.player_mode_shuffle,
+  );
+
+  fun next(): AudioPlaybackMode {
+    val all = entries
+    return all[(ordinal + 1) % all.size]
+  }
+
+  fun applyTo(player: Player) {
+    player.repeatMode = repeatMode
+    player.shuffleModeEnabled = shuffleModeEnabled
+  }
+
+  companion object {
+    fun fromStorageName(value: String?): AudioPlaybackMode =
+      entries.firstOrNull { it.name == value } ?: SERIES
+
+    fun fromPlayerState(repeatMode: Int, shuffleModeEnabled: Boolean): AudioPlaybackMode =
+      when {
+        shuffleModeEnabled -> SHUFFLE
+        repeatMode == Player.REPEAT_MODE_ONE -> LOOP_ONE
+        repeatMode == Player.REPEAT_MODE_ALL -> LOOP_ALL
+        else -> SERIES
+      }
+  }
+}
+
+interface AudioPlaybackModeStore {
+  fun loadMode(): AudioPlaybackMode
+
+  fun saveMode(mode: AudioPlaybackMode)
+}
+
+class SharedPrefsAudioPlaybackModeStore(context: Context) : AudioPlaybackModeStore {
+
+  private val prefs =
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  override fun loadMode(): AudioPlaybackMode =
+    AudioPlaybackMode.fromStorageName(prefs.getString(KEY_PLAYBACK_MODE, null))
+
+  override fun saveMode(mode: AudioPlaybackMode) {
+    prefs.edit().putString(KEY_PLAYBACK_MODE, mode.name).apply()
+  }
+
+  companion object {
+    private const val PREFS_NAME = "audio_playback_mode_prefs"
+    private const val KEY_PLAYBACK_MODE = "audio_playback_mode"
+  }
+}
+
+data class LiquidGlassSettings(
+  val glassTransparency: Float = DEFAULT_GLASS_TRANSPARENCY,
+  val glassBlurDp: Float = DEFAULT_GLASS_BLUR_DP,
+) {
+  val clampedTransparency: Float
+    get() = glassTransparency.coerceIn(MIN_GLASS_TRANSPARENCY, MAX_GLASS_TRANSPARENCY)
+
+  val clampedBlurDp: Float
+    get() = glassBlurDp.coerceIn(MIN_GLASS_BLUR_DP, MAX_GLASS_BLUR_DP)
+
+  val cardBaseAlpha: Float
+    get() = resolveGlassCardBaseAlpha(clampedTransparency)
+
+  val backdropScrimAlpha: Float
+    get() = resolveBackdropScrimAlpha(clampedBlurDp)
+
+  val transparencyPercent: Int
+    get() = (clampedTransparency * 100f).roundToInt()
+
+  val blurDpRounded: Int
+    get() = clampedBlurDp.roundToInt()
+
+  companion object {
+    const val MIN_GLASS_TRANSPARENCY = 0.04f
+    const val MAX_GLASS_TRANSPARENCY = 0.45f
+    const val DEFAULT_GLASS_TRANSPARENCY = 0.14f
+
+    const val MIN_GLASS_BLUR_DP = 0f
+    const val MAX_GLASS_BLUR_DP = 30f
+    const val DEFAULT_GLASS_BLUR_DP = 14f
+
+    fun resolveGlassCardBaseAlpha(transparency: Float): Float {
+      val clamped = transparency.coerceIn(MIN_GLASS_TRANSPARENCY, MAX_GLASS_TRANSPARENCY)
+      return (clamped * 2.4f).coerceIn(0.12f, 0.72f)
+    }
+
+    fun resolveBackdropScrimAlpha(blurDp: Float): Float {
+      val ratio =
+        (blurDp.coerceIn(MIN_GLASS_BLUR_DP, MAX_GLASS_BLUR_DP) - MIN_GLASS_BLUR_DP) /
+          (MAX_GLASS_BLUR_DP - MIN_GLASS_BLUR_DP)
+      return 0.10f + ratio * (0.50f - 0.10f)
+    }
+  }
+}
+
+interface LiquidGlassSettingsStore {
+  fun loadSettings(): LiquidGlassSettings
+
+  fun saveSettings(settings: LiquidGlassSettings)
+
+  fun resetDefaults(): LiquidGlassSettings
+}
+
+class SharedPrefsLiquidGlassSettingsStore(context: Context) : LiquidGlassSettingsStore {
+
+  private val prefs =
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  override fun loadSettings(): LiquidGlassSettings {
+    val transparency =
+      prefs.getFloat(KEY_GLASS_TRANSPARENCY, LiquidGlassSettings.DEFAULT_GLASS_TRANSPARENCY)
+    val blurDp = prefs.getFloat(KEY_GLASS_BLUR_DP, LiquidGlassSettings.DEFAULT_GLASS_BLUR_DP)
+    return LiquidGlassSettings(
+      glassTransparency =
+        transparency.coerceIn(
+          LiquidGlassSettings.MIN_GLASS_TRANSPARENCY,
+          LiquidGlassSettings.MAX_GLASS_TRANSPARENCY,
+        ),
+      glassBlurDp =
+        blurDp.coerceIn(
+          LiquidGlassSettings.MIN_GLASS_BLUR_DP,
+          LiquidGlassSettings.MAX_GLASS_BLUR_DP,
+        ),
+    )
+  }
+
+  override fun saveSettings(settings: LiquidGlassSettings) {
+    prefs
+      .edit()
+      .putFloat(KEY_GLASS_TRANSPARENCY, settings.clampedTransparency)
+      .putFloat(KEY_GLASS_BLUR_DP, settings.clampedBlurDp)
+      .apply()
+  }
+
+  override fun resetDefaults(): LiquidGlassSettings {
+    val defaults = LiquidGlassSettings()
+    saveSettings(defaults)
+    return defaults
+  }
+
+  companion object {
+    private const val PREFS_NAME = "liquid_glass_settings_prefs"
+    private const val KEY_GLASS_TRANSPARENCY = "glass_transparency"
+    private const val KEY_GLASS_BLUR_DP = "glass_blur_dp"
+  }
+}
 
 data class PlayableItem(
   val uri: Uri,
@@ -77,20 +254,23 @@ fun formatAudioCardSubtitle(artist: String?, formatLabel: String?): String? {
 }
 
 fun buildExoMediaItem(item: PlayableItem): MediaItem {
+  val resolvedTitle = item.displayName.trim().ifEmpty { DEFAULT_MEDIA_ARTIST }
+  val resolvedArtist = item.artist?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MEDIA_ARTIST
+
   val requestExtras =
     Bundle().apply {
-      putString(MEDIA_EXTRA_DISPLAY_NAME, item.displayName)
+      putString(MEDIA_EXTRA_DISPLAY_NAME, resolvedTitle)
       if (!item.mimeTypeOverride.isNullOrBlank()) {
         putString(MEDIA_EXTRA_MIME_TYPE, item.mimeTypeOverride)
       }
-      if (!item.artist.isNullOrBlank()) {
-        putString(MEDIA_EXTRA_ARTIST, item.artist)
-      }
+      putString(MEDIA_EXTRA_ARTIST, resolvedArtist)
     }
-  val metadataBuilder = MediaMetadata.Builder().setTitle(item.displayName)
-  if (!item.artist.isNullOrBlank()) {
-    metadataBuilder.setArtist(item.artist)
-  }
+  val metadataBuilder =
+    MediaMetadata.Builder()
+      .setTitle(resolvedTitle)
+      .setDisplayTitle(resolvedTitle)
+      .setArtist(resolvedArtist)
+      .setIsPlayable(true)
   if (!item.mimeTypeOverride.isNullOrBlank()) {
     metadataBuilder.setExtras(
       Bundle().apply { putString(MEDIA_METADATA_EXTRA_MIME_TYPE, item.mimeTypeOverride) }
@@ -122,11 +302,14 @@ fun resolveMediaItemForPlayback(mediaItem: MediaItem): MediaItem {
       ?: metadataExtras?.getString(MEDIA_METADATA_EXTRA_MIME_TYPE)?.takeIf { it.isNotBlank() }
       ?: requestExtras?.getString(MEDIA_EXTRA_MIME_TYPE)?.takeIf { it.isNotBlank() }
   val resolvedTitle =
-    mediaItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }
-      ?: requestExtras?.getString(MEDIA_EXTRA_DISPLAY_NAME)
+    mediaItem.mediaMetadata.title?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      ?: mediaItem.mediaMetadata.displayTitle?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      ?: requestExtras?.getString(MEDIA_EXTRA_DISPLAY_NAME)?.trim()?.takeIf { it.isNotEmpty() }
+      ?: DEFAULT_MEDIA_ARTIST
   val resolvedArtist =
-    mediaItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }
-      ?: requestExtras?.getString(MEDIA_EXTRA_ARTIST)
+    mediaItem.mediaMetadata.artist?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      ?: requestExtras?.getString(MEDIA_EXTRA_ARTIST)?.trim()?.takeIf { it.isNotEmpty() }
+      ?: DEFAULT_MEDIA_ARTIST
 
   val builder =
     MediaItem.Builder()
@@ -140,13 +323,13 @@ fun resolveMediaItemForPlayback(mediaItem: MediaItem): MediaItem {
   } else {
     builder.setMimeType(null)
   }
-  val metadataBuilder = mediaItem.mediaMetadata.buildUpon()
-  if (!resolvedTitle.isNullOrBlank()) {
-    metadataBuilder.setTitle(resolvedTitle)
-  }
-  if (!resolvedArtist.isNullOrBlank()) {
-    metadataBuilder.setArtist(resolvedArtist)
-  }
+  val metadataBuilder =
+    mediaItem.mediaMetadata
+      .buildUpon()
+      .setTitle(resolvedTitle)
+      .setDisplayTitle(resolvedTitle)
+      .setArtist(resolvedArtist)
+      .setIsPlayable(true)
   builder.setMediaMetadata(metadataBuilder.build())
   return builder.build()
 }

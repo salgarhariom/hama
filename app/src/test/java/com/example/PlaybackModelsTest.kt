@@ -1,19 +1,29 @@
 package com.example
 
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.test.core.app.ApplicationProvider
 import com.example.media.AudioItem
 import com.example.media.VideoItem
+import com.example.player.AudioPlaybackMode
 import com.example.player.AudioSwipeDirection
+import com.example.player.DEFAULT_MEDIA_ARTIST
+import com.example.player.LiquidGlassSettings
 import com.example.player.MEDIA_METADATA_EXTRA_MIME_TYPE
 import com.example.player.PlayableItem
 import com.example.player.PlaybackService
 import com.example.player.PlayerGestureUtils
 import com.example.player.PlayerResizeMode
+import com.example.player.SharedPrefsAudioPlaybackModeStore
+import com.example.player.SharedPrefsLiquidGlassSettingsStore
 import com.example.player.TapZone
 import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
@@ -592,5 +602,192 @@ class PlaybackModelsTest {
         retriedIndices = emptySet(),
       )
     )
+  }
+
+  @Test
+  fun `AudioPlaybackMode enum maps repeat shuffle flags and cycles in order`() {
+    assertEquals(Player.REPEAT_MODE_OFF, AudioPlaybackMode.SERIES.repeatMode)
+    assertFalse(AudioPlaybackMode.SERIES.shuffleModeEnabled)
+
+    assertEquals(Player.REPEAT_MODE_ALL, AudioPlaybackMode.LOOP_ALL.repeatMode)
+    assertFalse(AudioPlaybackMode.LOOP_ALL.shuffleModeEnabled)
+
+    assertEquals(Player.REPEAT_MODE_ONE, AudioPlaybackMode.LOOP_ONE.repeatMode)
+    assertFalse(AudioPlaybackMode.LOOP_ONE.shuffleModeEnabled)
+
+    assertEquals(Player.REPEAT_MODE_ALL, AudioPlaybackMode.SHUFFLE.repeatMode)
+    assertTrue(AudioPlaybackMode.SHUFFLE.shuffleModeEnabled)
+
+    assertEquals(AudioPlaybackMode.LOOP_ALL, AudioPlaybackMode.SERIES.next())
+    assertEquals(AudioPlaybackMode.LOOP_ONE, AudioPlaybackMode.LOOP_ALL.next())
+    assertEquals(AudioPlaybackMode.SHUFFLE, AudioPlaybackMode.LOOP_ONE.next())
+    assertEquals(AudioPlaybackMode.SERIES, AudioPlaybackMode.SHUFFLE.next())
+
+    assertEquals(
+      AudioPlaybackMode.SERIES,
+      AudioPlaybackMode.fromPlayerState(Player.REPEAT_MODE_OFF, false),
+    )
+    assertEquals(
+      AudioPlaybackMode.LOOP_ALL,
+      AudioPlaybackMode.fromPlayerState(Player.REPEAT_MODE_ALL, false),
+    )
+    assertEquals(
+      AudioPlaybackMode.LOOP_ONE,
+      AudioPlaybackMode.fromPlayerState(Player.REPEAT_MODE_ONE, false),
+    )
+    assertEquals(
+      AudioPlaybackMode.SHUFFLE,
+      AudioPlaybackMode.fromPlayerState(Player.REPEAT_MODE_ALL, true),
+    )
+  }
+
+  @Test
+  fun `SharedPrefsAudioPlaybackModeStore persists and reloads chosen playback mode`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val store = SharedPrefsAudioPlaybackModeStore(context)
+    try {
+      store.saveMode(AudioPlaybackMode.SERIES)
+      assertEquals(AudioPlaybackMode.SERIES, SharedPrefsAudioPlaybackModeStore(context).loadMode())
+
+      store.saveMode(AudioPlaybackMode.LOOP_ONE)
+      assertEquals(AudioPlaybackMode.LOOP_ONE, SharedPrefsAudioPlaybackModeStore(context).loadMode())
+
+      store.saveMode(AudioPlaybackMode.SHUFFLE)
+      assertEquals(AudioPlaybackMode.SHUFFLE, SharedPrefsAudioPlaybackModeStore(context).loadMode())
+    } finally {
+      store.saveMode(AudioPlaybackMode.SERIES)
+    }
+  }
+
+  @Test
+  fun `buildExoMediaItem and resolveMediaItemForPlayback always populate title displayTitle and Hama Player artist fallback`() {
+    val uri = Uri.parse("content://com.android.externalstorage.documents/document/999")
+    val item =
+      PlayableItem(
+        uri = uri,
+        displayName = "tempfile_track.mp3",
+        mimeTypeOverride = "audio/mpeg",
+        isAudio = true,
+        artist = null,
+      )
+    val built = buildExoMediaItem(item)
+    assertEquals("tempfile_track.mp3", built.mediaMetadata.title?.toString())
+    assertEquals("tempfile_track.mp3", built.mediaMetadata.displayTitle?.toString())
+    assertEquals(DEFAULT_MEDIA_ARTIST, built.mediaMetadata.artist?.toString())
+
+    val stripped =
+      MediaItem.Builder()
+        .setMediaId(uri.toString())
+        .setRequestMetadata(built.requestMetadata)
+        .build()
+    val resolved = resolveMediaItemForPlayback(stripped)
+    assertEquals("tempfile_track.mp3", resolved.mediaMetadata.title?.toString())
+    assertEquals("tempfile_track.mp3", resolved.mediaMetadata.displayTitle?.toString())
+    assertEquals(DEFAULT_MEDIA_ARTIST, resolved.mediaMetadata.artist?.toString())
+  }
+
+  @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+  @Test
+  fun `PlaybackService sets IMPORTANCE_LOW VISIBILITY_PUBLIC lock screen channel notification provider and persisted mode`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val store = SharedPrefsAudioPlaybackModeStore(context)
+    store.saveMode(AudioPlaybackMode.SHUFFLE)
+    val controller = Robolectric.buildService(PlaybackService::class.java).create()
+    try {
+      val service = controller.get()
+      val notificationManager =
+        service.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val channel =
+        notificationManager.getNotificationChannel(PlaybackService.PLAYBACK_NOTIFICATION_CHANNEL_ID)
+      assertNotNull(channel)
+      assertEquals(NotificationManager.IMPORTANCE_LOW, channel!!.importance)
+      assertEquals(Notification.VISIBILITY_PUBLIC, channel.lockscreenVisibility)
+
+      assertEquals("DefaultMediaNotificationProvider", service.notificationProviderClassName)
+      assertNotNull(service.mediaSessionInstance)
+
+      val player = service.playerInstance!!
+      assertEquals(Player.REPEAT_MODE_ALL, player.repeatMode)
+      assertTrue(player.shuffleModeEnabled)
+      player.setMediaItems(
+        listOf(
+          buildExoMediaItem(
+            PlayableItem(
+              uri = Uri.parse("content://media/external/audio/media/1"),
+              displayName = "Track A.mp3",
+              mimeTypeOverride = "audio/mpeg",
+              isAudio = true,
+            )
+          ),
+          buildExoMediaItem(
+            PlayableItem(
+              uri = Uri.parse("content://media/external/audio/media/2"),
+              displayName = "Track B.mp3",
+              mimeTypeOverride = "audio/mpeg",
+              isAudio = true,
+            )
+          ),
+        )
+      )
+      val sessionCommands = service.sessionAvailablePlayerCommands!!
+      assertTrue(sessionCommands.contains(Player.COMMAND_PLAY_PAUSE))
+      assertTrue(sessionCommands.contains(Player.COMMAND_SEEK_TO_PREVIOUS))
+      assertTrue(sessionCommands.contains(Player.COMMAND_SEEK_TO_NEXT))
+      assertTrue(sessionCommands.contains(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM))
+      assertTrue(sessionCommands.contains(Player.COMMAND_SET_REPEAT_MODE))
+      assertTrue(sessionCommands.contains(Player.COMMAND_SET_SHUFFLE_MODE))
+
+      assertTrue(player.availableCommands.contains(Player.COMMAND_PLAY_PAUSE))
+      assertTrue(player.availableCommands.contains(Player.COMMAND_SEEK_TO_PREVIOUS))
+      assertTrue(player.availableCommands.contains(Player.COMMAND_SEEK_TO_NEXT))
+      assertTrue(player.availableCommands.contains(Player.COMMAND_SET_REPEAT_MODE))
+      assertTrue(player.availableCommands.contains(Player.COMMAND_SET_SHUFFLE_MODE))
+    } finally {
+      controller.destroy()
+      store.saveMode(AudioPlaybackMode.SERIES)
+    }
+  }
+
+  @Test
+  fun `LiquidGlassSettings clamps ranges and scales card alpha and backdrop scrim`() {
+    val defaults = LiquidGlassSettings()
+    assertEquals(0.14f, defaults.clampedTransparency, 0.001f)
+    assertEquals(14f, defaults.clampedBlurDp, 0.001f)
+    assertEquals(14, defaults.transparencyPercent)
+    assertEquals(14, defaults.blurDpRounded)
+
+    val underflow = LiquidGlassSettings(glassTransparency = -0.2f, glassBlurDp = -5f)
+    assertEquals(LiquidGlassSettings.MIN_GLASS_TRANSPARENCY, underflow.clampedTransparency, 0.001f)
+    assertEquals(LiquidGlassSettings.MIN_GLASS_BLUR_DP, underflow.clampedBlurDp, 0.001f)
+    assertEquals(0.10f, underflow.backdropScrimAlpha, 0.001f)
+
+    val overflow = LiquidGlassSettings(glassTransparency = 0.99f, glassBlurDp = 80f)
+    assertEquals(LiquidGlassSettings.MAX_GLASS_TRANSPARENCY, overflow.clampedTransparency, 0.001f)
+    assertEquals(LiquidGlassSettings.MAX_GLASS_BLUR_DP, overflow.clampedBlurDp, 0.001f)
+    assertEquals(0.50f, overflow.backdropScrimAlpha, 0.001f)
+  }
+
+  @Test
+  fun `SharedPrefsLiquidGlassSettingsStore persists reloads and resets glass settings`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val store = SharedPrefsLiquidGlassSettingsStore(context)
+    try {
+      store.resetDefaults()
+      val custom = LiquidGlassSettings(glassTransparency = 0.36f, glassBlurDp = 24f)
+      store.saveSettings(custom)
+
+      val reloaded = SharedPrefsLiquidGlassSettingsStore(context).loadSettings()
+      assertEquals(0.36f, reloaded.clampedTransparency, 0.001f)
+      assertEquals(24f, reloaded.clampedBlurDp, 0.001f)
+
+      val reset = store.resetDefaults()
+      assertEquals(LiquidGlassSettings.DEFAULT_GLASS_TRANSPARENCY, reset.clampedTransparency, 0.001f)
+      assertEquals(LiquidGlassSettings.DEFAULT_GLASS_BLUR_DP, reset.clampedBlurDp, 0.001f)
+      val afterReset = SharedPrefsLiquidGlassSettingsStore(context).loadSettings()
+      assertEquals(14, afterReset.transparencyPercent)
+      assertEquals(14, afterReset.blurDpRounded)
+    } finally {
+      store.resetDefaults()
+    }
   }
 }

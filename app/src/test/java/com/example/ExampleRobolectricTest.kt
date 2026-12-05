@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -33,6 +34,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.up
@@ -59,7 +61,11 @@ import com.example.other.ExtensionlessFileItem
 import com.example.other.OtherFolderScanResult
 import com.example.other.OtherFolderScanner
 import com.example.permissions.MediaPermissionStatus
+import com.example.player.AudioPlaybackMode
+import com.example.player.LiquidGlassSettings
 import com.example.player.PlayableItem
+import com.example.player.SharedPrefsAudioPlaybackModeStore
+import com.example.player.SharedPrefsLiquidGlassSettingsStore
 import com.example.settings.LauncherIconPreset
 import com.example.settings.SharedPrefsDeveloperSettingsStore
 import com.example.ui.SimpleMediaPlayerApp
@@ -2499,6 +2505,243 @@ class ExampleRobolectricTest {
       assertEquals(2, composeTestRule.onAllNodesWithText("00:00").fetchSemanticsNodes().size)
     } finally {
       underlyingPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 17 liquid glass playback mode button cycles modes persists and reapplies on reconnect`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val modeStore = SharedPrefsAudioPlaybackModeStore(context)
+    modeStore.saveMode(AudioPlaybackMode.SERIES)
+
+    val playerOne = ExoPlayer.Builder(context).build()
+    val playerTwo = ExoPlayer.Builder(context).build()
+    val wrappingPlayerOne =
+      object : ForwardingPlayer(playerOne) {
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+    val wrappingPlayerTwo =
+      object : ForwardingPlayer(playerTwo) {
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+
+    val playlist =
+      listOf(
+        PlayableItem(
+          uri = Uri.parse("content://media/external/audio/media/901"),
+          displayName = "Ocean Glass.mp3",
+          mimeTypeOverride = "audio/mpeg",
+          isAudio = true,
+          artist = "Synth Lab",
+        ),
+        PlayableItem(
+          uri = Uri.parse("content://media/external/audio/media/902"),
+          displayName = "Aurora Pulse.mp3",
+          mimeTypeOverride = "audio/mpeg",
+          isAudio = true,
+          artist = "Synth Lab",
+        ),
+      )
+
+    var useSecondSession by mutableStateOf(false)
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          if (!useSecondSession) {
+            PlayerScreen(
+              playlist = playlist,
+              startIndex = 0,
+              onBack = {},
+              playerOverride = wrappingPlayerOne,
+              audioPlaybackModeStoreOverride = modeStore,
+            )
+          } else {
+            PlayerScreen(
+              playlist = playlist,
+              startIndex = 0,
+              onBack = {},
+              playerOverride = wrappingPlayerTwo,
+              audioPlaybackModeStoreOverride = modeStore,
+            )
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // Initial mode: Series
+      composeTestRule.onNodeWithTag("audio_playback_mode_button").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Series").assertIsDisplayed()
+      assertEquals(Player.REPEAT_MODE_OFF, playerOne.repeatMode)
+      assertFalse(playerOne.shuffleModeEnabled)
+
+      // Tap 1: Loop All
+      composeTestRule.onNodeWithTag("audio_playback_mode_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Loop All").assertIsDisplayed()
+      assertEquals(Player.REPEAT_MODE_ALL, playerOne.repeatMode)
+      assertFalse(playerOne.shuffleModeEnabled)
+      assertEquals(AudioPlaybackMode.LOOP_ALL, modeStore.loadMode())
+
+      // Tap 2: Loop One
+      composeTestRule.onNodeWithTag("audio_playback_mode_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Loop One").assertIsDisplayed()
+      assertEquals(Player.REPEAT_MODE_ONE, playerOne.repeatMode)
+      assertFalse(playerOne.shuffleModeEnabled)
+      assertEquals(AudioPlaybackMode.LOOP_ONE, modeStore.loadMode())
+
+      // Tap 3: Shuffle
+      composeTestRule.onNodeWithTag("audio_playback_mode_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Shuffle").assertIsDisplayed()
+      assertEquals(Player.REPEAT_MODE_ALL, playerOne.repeatMode)
+      assertTrue(playerOne.shuffleModeEnabled)
+      assertEquals(AudioPlaybackMode.SHUFFLE, modeStore.loadMode())
+
+      // Re-open PlayerScreen with a fresh player -> restores Shuffle automatically
+      composeTestRule.runOnUiThread { useSecondSession = true }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Shuffle").assertIsDisplayed()
+      assertEquals(Player.REPEAT_MODE_ALL, playerTwo.repeatMode)
+      assertTrue(playerTwo.shuffleModeEnabled)
+    } finally {
+      playerOne.release()
+      playerTwo.release()
+      modeStore.saveMode(AudioPlaybackMode.SERIES)
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 18 3-dot audio settings menu adjusts blur transparency playback mode persists and resets defaults`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val modeStore = SharedPrefsAudioPlaybackModeStore(context)
+    val glassStore = SharedPrefsLiquidGlassSettingsStore(context)
+    modeStore.saveMode(AudioPlaybackMode.SERIES)
+    glassStore.resetDefaults()
+
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    val testAudioPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun prepare() = Unit
+
+        override fun pause() = Unit
+      }
+
+    val audioPlaylist =
+      listOf(
+        PlayableItem(
+          uri = Uri.parse("content://media/external/audio/media/951"),
+          displayName = "Frosted Synth.mp3",
+          mimeTypeOverride = "audio/mpeg",
+          isAudio = true,
+          artist = "Glass Lab",
+        ),
+        PlayableItem(
+          uri = Uri.parse("content://media/external/audio/media/952"),
+          displayName = "Clear Echo.flac",
+          mimeTypeOverride = "audio/flac",
+          isAudio = true,
+          artist = "Glass Lab",
+        ),
+      )
+
+    var remountSeed by mutableStateOf(0)
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          androidx.compose.runtime.key(remountSeed) {
+            PlayerScreen(
+              playlist = audioPlaylist,
+              startIndex = 0,
+              onBack = {},
+              playerOverride = testAudioPlayer,
+              audioPlaybackModeStoreOverride = modeStore,
+              liquidGlassSettingsStoreOverride = glassStore,
+            )
+          }
+        }
+      }
+
+      composeTestRule.waitForIdle()
+
+      // 3-dot button visible in audio top bar; open "Audio & Glass Settings" sheet
+      composeTestRule.onNodeWithTag("audio_more_options_button").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("audio_glass_settings_sheet").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Audio & Glass Settings").assertIsDisplayed()
+      composeTestRule.onNodeWithText("14%").assertIsDisplayed()
+      composeTestRule.onNodeWithText("14 dp").assertIsDisplayed()
+
+      // Adjust Glass Transparency slider -> live percentage updates & persists
+      composeTestRule
+        .onNodeWithTag("glass_transparency_slider")
+        .performScrollTo()
+        .performSemanticsAction(SemanticsActions.SetProgress) { it(0.40f) }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("40%").assertIsDisplayed()
+      assertEquals(0.40f, glassStore.loadSettings().clampedTransparency, 0.01f)
+
+      // Adjust Backdrop Blur / Frost slider -> live dp label updates & persists
+      composeTestRule
+        .onNodeWithTag("glass_blur_slider")
+        .performScrollTo()
+        .performSemanticsAction(SemanticsActions.SetProgress) { it(26f) }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("26 dp").assertIsDisplayed()
+      assertEquals(26f, glassStore.loadSettings().clampedBlurDp, 0.1f)
+
+      // Select Shuffle playback mode chip -> updates player, store, and card pill
+      composeTestRule
+        .onNodeWithTag("sheet_playback_mode_SHUFFLE")
+        .performScrollTo()
+        .performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(AudioPlaybackMode.SHUFFLE, modeStore.loadMode())
+      assertEquals(Player.REPEAT_MODE_ALL, underlyingPlayer.repeatMode)
+      assertTrue(underlyingPlayer.shuffleModeEnabled)
+
+      // Tap "Reset Glass Defaults" -> restores 14% and 14 dp
+      composeTestRule
+        .onNodeWithTag("reset_glass_defaults_button")
+        .performScrollTo()
+        .performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("14%").assertIsDisplayed()
+      composeTestRule.onNodeWithText("14 dp").assertIsDisplayed()
+      assertEquals(
+        LiquidGlassSettings.DEFAULT_GLASS_TRANSPARENCY,
+        glassStore.loadSettings().clampedTransparency,
+        0.001f,
+      )
+      assertEquals(
+        LiquidGlassSettings.DEFAULT_GLASS_BLUR_DP,
+        glassStore.loadSettings().clampedBlurDp,
+        0.001f,
+      )
+
+      // Re-save custom values and remount PlayerScreen -> verifies persisted glass settings reload automatically
+      glassStore.saveSettings(LiquidGlassSettings(glassTransparency = 0.28f, glassBlurDp = 22f))
+      composeTestRule.runOnUiThread { remountSeed += 1 }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("audio_more_options_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("28%").assertIsDisplayed()
+      composeTestRule.onNodeWithText("22 dp").assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
+      modeStore.saveMode(AudioPlaybackMode.SERIES)
+      glassStore.resetDefaults()
     }
   }
 }

@@ -96,8 +96,12 @@ import com.example.other.OtherTabSessionState
 import com.example.permissions.MediaPermissionHelper
 import com.example.permissions.MediaPermissionStatus
 import com.example.permissions.findActivity
+import com.example.player.AudioPlaybackModeStore
+import com.example.player.LiquidGlassSettingsStore
 import com.example.player.PlayableItem
 import com.example.player.PlaybackService
+import com.example.player.SharedPrefsAudioPlaybackModeStore
+import com.example.player.SharedPrefsLiquidGlassSettingsStore
 import com.example.player.findPlayableStartIndex
 import com.example.player.toPlayableItem
 import com.example.settings.DeveloperSettingsState
@@ -144,6 +148,8 @@ fun SimpleMediaPlayerApp(
   logoPickerOverride: (((Uri) -> Unit) -> Unit)? = null,
   musicFolderPrefsStoreOverride: MusicFolderPrefsStore? = null,
   hasAllFilesAccessOverride: Boolean? = null,
+  audioPlaybackModeStoreOverride: AudioPlaybackModeStore? = null,
+  liquidGlassSettingsStoreOverride: LiquidGlassSettingsStore? = null,
 ) {
   val context = LocalContext.current
   val isInspectionMode = LocalInspectionMode.current
@@ -216,6 +222,18 @@ fun SimpleMediaPlayerApp(
     remember(context, isInspectionMode, musicFolderPrefsStoreOverride) {
       musicFolderPrefsStoreOverride
         ?: if (!isInspectionMode) SharedPrefsMusicFolderPrefsStore(context) else null
+    }
+
+  val audioPlaybackModeStore =
+    remember(context, isInspectionMode, audioPlaybackModeStoreOverride) {
+      audioPlaybackModeStoreOverride
+        ?: if (!isInspectionMode) SharedPrefsAudioPlaybackModeStore(context) else null
+    }
+
+  val liquidGlassSettingsStore =
+    remember(context, isInspectionMode, liquidGlassSettingsStoreOverride) {
+      liquidGlassSettingsStoreOverride
+        ?: if (!isInspectionMode) SharedPrefsLiquidGlassSettingsStore(context) else null
     }
 
   val otherScanner =
@@ -369,6 +387,7 @@ fun SimpleMediaPlayerApp(
       controllerFuture.addListener(
         {
           runCatching { controllerFuture.get() }.getOrNull()?.let { controller ->
+            audioPlaybackModeStore?.loadMode()?.applyTo(controller)
             persistentMediaController = controller
           }
         },
@@ -531,6 +550,8 @@ fun SimpleMediaPlayerApp(
         playerOverride = screenPlayerOverride,
         reuseExistingPlayback = playback.reuseExistingSession,
         connectToPlaybackService = !isAudioSession,
+        audioPlaybackModeStoreOverride = audioPlaybackModeStore,
+        liquidGlassSettingsStoreOverride = liquidGlassSettingsStore,
         modifier = modifier,
       )
     }
@@ -748,16 +769,16 @@ fun SimpleMediaPlayerApp(
         val session = backgroundAudioSession
         val player = activeAudioPlayer
         if (session != null && player != null && session.playlist.size > 1) {
-          val nextIndex =
-            if (player.hasNextMediaItem()) {
-              player.seekToNextMediaItem()
-              (session.currentIndex + 1).coerceAtMost(session.playlist.lastIndex)
-            } else {
-              val target = (session.currentIndex + 1) % session.playlist.size
-              player.seekTo(target, 0L)
-              target
-            }
-          backgroundAudioSession = session.copy(currentIndex = nextIndex)
+          if (player.hasNextMediaItem()) {
+            player.seekToNextMediaItem()
+          } else {
+            val target = (session.currentIndex + 1) % session.playlist.size
+            player.seekTo(target, 0L)
+          }
+          val resolvedIndex =
+            player.currentMediaItemIndex.takeIf { it in session.playlist.indices }
+              ?: ((session.currentIndex + 1) % session.playlist.size)
+          backgroundAudioSession = session.copy(currentIndex = resolvedIndex)
         }
       },
       onMiniPlayerClose = { stopBackgroundAudioSession() },

@@ -1,11 +1,15 @@
 package com.example
 
 import android.net.Uri
+import android.os.Bundle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import com.example.media.AudioItem
 import com.example.media.VideoItem
 import com.example.player.AudioSwipeDirection
+import com.example.player.MEDIA_METADATA_EXTRA_MIME_TYPE
 import com.example.player.PlayableItem
 import com.example.player.PlaybackService
 import com.example.player.PlayerGestureUtils
@@ -18,6 +22,7 @@ import com.example.player.formatAudioCardSubtitle
 import com.example.player.formatToMimeType
 import com.example.player.inferFormatLabel
 import com.example.player.resolveMediaItemForPlayback
+import com.example.player.shouldRetryWithoutMimeTypeOverride
 import com.example.player.toPlayableItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -492,5 +497,100 @@ class PlaybackModelsTest {
         maxTranslationPx = 280f,
       )
     assertEquals(70f, boundaryTranslation, 0.01f)
+  }
+
+  @Test
+  fun `resolveMediaItemForPlayback restores mime_type from MediaMetadata extras across IPC`() {
+    val uri = Uri.parse("content://com.android.externalstorage.documents/document/88")
+    val item =
+      PlayableItem(
+        uri = uri,
+        displayName = "mystery_file.mp3",
+        mimeTypeOverride = "audio/mpeg",
+        isAudio = true,
+      )
+    val built = buildExoMediaItem(item)
+    assertEquals("audio/mpeg", built.mediaMetadata.extras?.getString(MEDIA_METADATA_EXTRA_MIME_TYPE))
+
+    // Simulate MediaController IPC keeping MediaMetadata.extras while dropping localConfiguration and requestExtras
+    val strippedIpcItem =
+      MediaItem.Builder()
+        .setMediaId(uri.toString())
+        .setMediaMetadata(
+          MediaMetadata.Builder()
+            .setTitle("mystery_file.mp3")
+            .setExtras(Bundle().apply { putString("mime_type", "audio/mpeg") })
+            .build()
+        )
+        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
+        .build()
+
+    val resolved = resolveMediaItemForPlayback(strippedIpcItem)
+    assertEquals(uri, resolved.localConfiguration?.uri)
+    assertEquals("audio/mpeg", resolved.localConfiguration?.mimeType)
+  }
+
+  @Test
+  fun `shouldRetryWithoutMimeTypeOverride retries container errors once only when override present`() {
+    val withMime =
+      PlayableItem(
+        uri = Uri.parse("content://example/1"),
+        displayName = "video_as_mp3.mp3",
+        mimeTypeOverride = "audio/mpeg",
+        isAudio = true,
+      )
+    val withoutMime = withMime.copy(mimeTypeOverride = null)
+
+    assertTrue(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        activeItem = withMime,
+        currentIndex = 0,
+        retriedIndices = emptySet(),
+      )
+    )
+    assertTrue(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        activeItem = withMime,
+        currentIndex = 1,
+        retriedIndices = setOf(0),
+      )
+    )
+    assertTrue(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        activeItem = withMime,
+        currentIndex = 0,
+        retriedIndices = emptySet(),
+      )
+    )
+    // Already retried once at index 0 -> do not retry again
+    assertFalse(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        activeItem = withMime,
+        currentIndex = 0,
+        retriedIndices = setOf(0),
+      )
+    )
+    // No mimeTypeOverride -> cannot retry without override
+    assertFalse(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        activeItem = withoutMime,
+        currentIndex = 0,
+        retriedIndices = emptySet(),
+      )
+    )
+    // Non-container error -> do not retry
+    assertFalse(
+      shouldRetryWithoutMimeTypeOverride(
+        errorCode = PlaybackException.ERROR_CODE_TIMEOUT,
+        activeItem = withMime,
+        currentIndex = 0,
+        retriedIndices = emptySet(),
+      )
+    )
   }
 }

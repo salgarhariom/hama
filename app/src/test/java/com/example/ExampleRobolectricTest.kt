@@ -40,9 +40,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -550,6 +553,8 @@ class ExampleRobolectricTest {
             null,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
           )
+        // First failure triggers automatic container-sniff retry; second failure shows error overlay
+        listeners.toList().forEach { it.onPlayerError(error) }
         listeners.toList().forEach { it.onPlayerError(error) }
       }
       composeTestRule.waitForIdle()
@@ -2259,6 +2264,241 @@ class ExampleRobolectricTest {
     } finally {
       underlyingPlayer.release()
       activityController.pause().stop().destroy()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 16 container sniff fallback retries once without mimeTypeOverride and shows error only if retry fails`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    val listeners = mutableListOf<Player.Listener>()
+    val submittedMimeTypes = mutableListOf<String?>()
+    var prepareCount = 0
+    var playCount = 0
+
+    val testPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun addListener(listener: Player.Listener) {
+          super.addListener(listener)
+          listeners.add(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+          super.removeListener(listener)
+          listeners.remove(listener)
+        }
+
+        override fun setMediaItems(
+          mediaItems: MutableList<MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          submittedMimeTypes.add(mediaItems.getOrNull(startIndex)?.localConfiguration?.mimeType)
+        }
+
+        override fun replaceMediaItem(index: Int, mediaItem: MediaItem) {
+          submittedMimeTypes.add(mediaItem.localConfiguration?.mimeType)
+        }
+
+        override fun getMediaItemCount(): Int = 1
+
+        override fun getCurrentMediaItemIndex(): Int = 0
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) = Unit
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) = Unit
+
+        override fun prepare() {
+          prepareCount++
+        }
+
+        override fun play() {
+          playCount++
+        }
+
+        override fun pause() = Unit
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          PlayerScreen(
+            playlist =
+              listOf(
+                PlayableItem(
+                  uri = Uri.parse("content://com.android.externalstorage.documents/document/701"),
+                  displayName = "video_played_as_mp3.mp3",
+                  mimeTypeOverride = "audio/mpeg",
+                  isAudio = true,
+                )
+              ),
+            startIndex = 0,
+            onBack = {},
+            playerOverride = testPlayer,
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      assertEquals(listOf("audio/mpeg"), submittedMimeTypes)
+      val initialPrepares = prepareCount
+
+      // First container error triggers automatic sniff retry without mimeTypeOverride (mimeType == null)
+      composeTestRule.runOnUiThread {
+        val error =
+          PlaybackException(
+            "Unsupported container",
+            null,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+          )
+        listeners.toList().forEach { it.onPlayerError(error) }
+      }
+      composeTestRule.waitForIdle()
+
+      assertEquals(listOf("audio/mpeg", null), submittedMimeTypes)
+      assertTrue(prepareCount > initialPrepares)
+      assertTrue(playCount >= 1)
+      composeTestRule.onNodeWithText("Playback Error").assertDoesNotExist()
+
+      // If retry also fails, error overlay appears
+      composeTestRule.runOnUiThread {
+        val retryError =
+          PlaybackException(
+            "Still unsupported",
+            null,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+          )
+        listeners.toList().forEach { it.onPlayerError(retryError) }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("Playback Error").performScrollTo().assertIsDisplayed()
+    } finally {
+      underlyingPlayer.release()
+    }
+  }
+
+  @androidx.annotation.OptIn(UnstableApi::class)
+  @Test
+  fun `stage 16 audio mode updates delayed timeline duration resets on transition and recovers from idle on next`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val underlyingPlayer = ExoPlayer.Builder(context).build()
+    val listeners = mutableListOf<Player.Listener>()
+    var fakeIndex = 0
+    var fakeDuration = C.TIME_UNSET
+    var fakePosition = 0L
+    var fakeState = Player.STATE_IDLE
+    var prepareCount = 0
+
+    val testAudioPlayer =
+      object : ForwardingPlayer(underlyingPlayer) {
+        override fun addListener(listener: Player.Listener) {
+          super.addListener(listener)
+          listeners.add(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+          super.removeListener(listener)
+          listeners.remove(listener)
+        }
+
+        override fun setMediaItems(
+          mediaItems: MutableList<MediaItem>,
+          startIndex: Int,
+          startPositionMs: Long,
+        ) {
+          fakeIndex = startIndex
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+          fakeIndex = mediaItemIndex
+        }
+
+        override fun getMediaItemCount(): Int = 2
+
+        override fun getCurrentMediaItemIndex(): Int = fakeIndex
+
+        override fun hasNextMediaItem(): Boolean = fakeIndex < 1
+
+        override fun seekToNextMediaItem() {
+          if (fakeIndex < 1) fakeIndex++
+        }
+
+        override fun getPlaybackState(): Int = fakeState
+
+        override fun getDuration(): Long = fakeDuration
+
+        override fun getCurrentPosition(): Long = fakePosition
+
+        override fun prepare() {
+          prepareCount++
+        }
+
+        override fun pause() = Unit
+      }
+
+    try {
+      composeTestRule.setContent {
+        SimpleMediaPlayerTheme(darkTheme = true) {
+          PlayerScreen(
+            playlist =
+              listOf(
+                PlayableItem(
+                  uri = Uri.parse("content://com.android.externalstorage.documents/document/801"),
+                  displayName = "Clip A.mp3",
+                  mimeTypeOverride = "audio/mpeg",
+                  isAudio = true,
+                ),
+                PlayableItem(
+                  uri = Uri.parse("content://com.android.externalstorage.documents/document/802"),
+                  displayName = "Clip B.mp3",
+                  mimeTypeOverride = "audio/mpeg",
+                  isAudio = true,
+                ),
+              ),
+            startIndex = 0,
+            onBack = {},
+            playerOverride = testAudioPlayer,
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      // Initially duration is TIME_UNSET -> shows 00:00
+      assertEquals(2, composeTestRule.onAllNodesWithText("00:00").fetchSemanticsNodes().size)
+
+      // Timeline resolves duration (2m15s) and position advances to 00:35 -> remaining -01:40
+      composeTestRule.runOnUiThread {
+        fakeState = Player.STATE_READY
+        fakeDuration = 135_000L
+        fakePosition = 35_000L
+        listeners.toList().forEach {
+          it.onTimelineChanged(Timeline.EMPTY, Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE)
+        }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithText("00:35").assertIsDisplayed()
+      composeTestRule.onNodeWithText("-01:40").assertIsDisplayed()
+
+      // Transition to next item when player was IDLE resets duration to 00:00 and re-calls prepare()
+      val preparesBeforeNext = prepareCount
+      composeTestRule.runOnUiThread {
+        fakeState = Player.STATE_IDLE
+        fakeDuration = C.TIME_UNSET
+        fakePosition = 0L
+      }
+      composeTestRule.onNodeWithContentDescription("Next").performClick()
+      composeTestRule.waitForIdle()
+      assertTrue(prepareCount > preparesBeforeNext)
+      composeTestRule.runOnUiThread {
+        listeners.toList().forEach {
+          it.onMediaItemTransition(null, Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
+        }
+      }
+      composeTestRule.waitForIdle()
+      assertEquals(2, composeTestRule.onAllNodesWithText("00:00").fetchSemanticsNodes().size)
+    } finally {
+      underlyingPlayer.release()
     }
   }
 }

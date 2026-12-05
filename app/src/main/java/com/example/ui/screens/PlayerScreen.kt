@@ -132,10 +132,14 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -154,6 +158,7 @@ import com.example.player.VerticalDragSide
 import com.example.player.buildExoMediaItem
 import com.example.player.formatAudioCardSubtitle
 import com.example.player.inferFormatLabel
+import com.example.player.shouldRetryWithoutMimeTypeOverride
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -258,6 +263,8 @@ fun PlayerScreen(
   var savedPositionMs by
     rememberSaveable(safeStartIndex, playlist.size, playlistSignature) { mutableLongStateOf(0L) }
   var hasPlaybackError by remember(playlist, safeStartIndex) { mutableStateOf(false) }
+  var retriedWithoutMimeIndices by
+    remember(playlist, safeStartIndex) { mutableStateOf(emptySet<Int>()) }
   var hasVideoFrames by remember(playlist, safeStartIndex) { mutableStateOf(false) }
   var isVideoPlaybackActive by remember { mutableStateOf(false) }
   var isPlaying by remember { mutableStateOf(false) }
@@ -333,7 +340,13 @@ fun PlayerScreen(
 
   val ownedExoPlayer =
     if (!isInspectionMode && playerOverride == null && !isAudioPlaylist) {
-      remember(context) { ExoPlayer.Builder(context).build() }
+      remember(context) {
+        val extractorsFactory =
+          DefaultExtractorsFactory().setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+        ExoPlayer.Builder(context)
+          .setMediaSourceFactory(DefaultMediaSourceFactory(context, extractorsFactory))
+          .build()
+      }
     } else {
       null
     }
@@ -382,6 +395,9 @@ fun PlayerScreen(
           if (!hasInitializedPlayback) safeStartIndex else currentIndex.coerceIn(0, mediaItems.lastIndex)
         val targetPosMs = if (!hasInitializedPlayback) 0L else savedPositionMs.coerceAtLeast(0L)
         hasPlaybackError = false
+        retriedWithoutMimeIndices = emptySet()
+        durationMs = 0L
+        currentPositionMs = 0L
         currentIndex = targetIndex
         activePlayer.setMediaItems(mediaItems, targetIndex, targetPosMs)
         activePlayer.seekToDefaultPosition(targetIndex)
@@ -410,8 +426,8 @@ fun PlayerScreen(
           currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
         }
         bufferedPositionMs = activePlayer.bufferedPosition.coerceAtLeast(0L)
-        val rawDuration = activePlayer.duration
-        durationMs = if (rawDuration != C.TIME_UNSET && rawDuration > 0L) rawDuration else 0L
+        durationMs =
+          activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: durationMs
       }
 
       val listener =
@@ -422,8 +438,15 @@ fun PlayerScreen(
               currentIndex = idx
             }
             hasPlaybackError = false
+            durationMs = 0L
+            currentPositionMs = 0L
+            bufferedPositionMs = 0L
             val size = activePlayer.videoSize
             hasVideoFrames = size.width > 0 && size.height > 0
+            syncPlayerState()
+          }
+
+          override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             syncPlayerState()
           }
 
@@ -454,9 +477,44 @@ fun PlayerScreen(
           }
 
           override fun onPlayerError(error: PlaybackException) {
-            hasPlaybackError = true
-            isVideoPlaybackActive = false
-            isPlaying = false
+            val activeIdx =
+              activePlayer.currentMediaItemIndex.takeIf { it in playlist.indices }
+                ?: currentIndex.coerceIn(0, playlist.lastIndex)
+            val activeItem = playlist.getOrNull(activeIdx)
+            if (shouldRetryWithoutMimeTypeOverride(
+                errorCode = error.errorCode,
+                activeItem = activeItem,
+                currentIndex = activeIdx,
+                retriedIndices = retriedWithoutMimeIndices,
+              ) && activeItem != null
+            ) {
+              retriedWithoutMimeIndices = retriedWithoutMimeIndices + activeIdx
+              hasPlaybackError = false
+              durationMs = 0L
+              currentPositionMs = 0L
+              val fallbackItem = buildExoMediaItem(activeItem.copy(mimeTypeOverride = null))
+              val updatedItems =
+                playlist.mapIndexed { index, item ->
+                  if (index in retriedWithoutMimeIndices) {
+                    buildExoMediaItem(item.copy(mimeTypeOverride = null))
+                  } else {
+                    buildExoMediaItem(item)
+                  }
+                }
+              if (activePlayer.mediaItemCount > activeIdx) {
+                runCatching { activePlayer.replaceMediaItem(activeIdx, fallbackItem) }
+                  .onFailure { activePlayer.setMediaItems(updatedItems, activeIdx, 0L) }
+              } else {
+                activePlayer.setMediaItems(updatedItems, activeIdx, 0L)
+              }
+              activePlayer.seekTo(activeIdx, 0L)
+              activePlayer.prepare()
+              activePlayer.play()
+            } else {
+              hasPlaybackError = true
+              isVideoPlaybackActive = false
+              isPlaying = false
+            }
           }
 
           override fun onEvents(player: Player, events: Player.Events) {
@@ -483,7 +541,7 @@ fun PlayerScreen(
       }
     }
 
-    LaunchedEffect(activePlayer, isPlaying, isSeeking, currentIndex) {
+    LaunchedEffect(activePlayer, currentIndex) {
       while (true) {
         val isHorizontallyDragging =
           gestureOverlayState.isDragging &&
@@ -492,10 +550,8 @@ fun PlayerScreen(
           currentPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
         }
         bufferedPositionMs = activePlayer.bufferedPosition.coerceAtLeast(0L)
-        val rawDuration = activePlayer.duration
-        if (rawDuration != C.TIME_UNSET && rawDuration > 0L) {
-          durationMs = rawDuration
-        }
+        durationMs =
+          activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: durationMs
         delay(250L)
       }
     }
@@ -764,6 +820,50 @@ fun PlayerScreen(
       )
     }
 
+    val skipToPreviousTrack: () -> Unit = {
+      val player = activePlayer
+      if (player != null) {
+        hasPlaybackError = false
+        if (player.hasPreviousMediaItem()) {
+          player.seekToPreviousMediaItem()
+        } else if (currentIndex > 0) {
+          player.seekTo(currentIndex - 1, 0L)
+        }
+        if (player.playbackState == Player.STATE_IDLE) {
+          player.prepare()
+          player.playWhenReady = true
+        }
+        val updatedIdx = player.currentMediaItemIndex
+        if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+          currentIndex = updatedIdx
+          durationMs = 0L
+          currentPositionMs = 0L
+        }
+      }
+    }
+
+    val skipToNextTrack: () -> Unit = {
+      val player = activePlayer
+      if (player != null) {
+        hasPlaybackError = false
+        if (player.hasNextMediaItem()) {
+          player.seekToNextMediaItem()
+        } else if (currentIndex < playlist.lastIndex) {
+          player.seekTo(currentIndex + 1, 0L)
+        }
+        if (player.playbackState == Player.STATE_IDLE) {
+          player.prepare()
+          player.playWhenReady = true
+        }
+        val updatedIdx = player.currentMediaItemIndex
+        if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
+          currentIndex = updatedIdx
+          durationMs = 0L
+          currentPositionMs = 0L
+        }
+      }
+    }
+
     if (currentItem.isAudio) {
       val canGoNext = (activePlayer?.hasNextMediaItem() == true) || currentIndex < playlist.lastIndex
       val canGoPrevious = (activePlayer?.hasPreviousMediaItem() == true) || currentIndex > 0
@@ -775,30 +875,8 @@ fun PlayerScreen(
         canGoNext = canGoNext,
         canGoPrevious = canGoPrevious,
         gestureState = audioGestureState,
-        onSwipeNext = {
-          val player = activePlayer ?: return@AudioGestureTouchSurface
-          if (player.hasNextMediaItem()) {
-            player.seekToNextMediaItem()
-          } else if (currentIndex < playlist.lastIndex) {
-            player.seekTo(currentIndex + 1, 0L)
-          }
-          val updatedIdx = player.currentMediaItemIndex
-          if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
-            currentIndex = updatedIdx
-          }
-        },
-        onSwipePrevious = {
-          val player = activePlayer ?: return@AudioGestureTouchSurface
-          if (player.hasPreviousMediaItem()) {
-            player.seekToPreviousMediaItem()
-          } else if (currentIndex > 0) {
-            player.seekTo(currentIndex - 1, 0L)
-          }
-          val updatedIdx = player.currentMediaItemIndex
-          if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
-            currentIndex = updatedIdx
-          }
-        },
+        onSwipeNext = skipToNextTrack,
+        onSwipePrevious = skipToPreviousTrack,
         modifier = Modifier.fillMaxSize().testTag("player_audio_gesture_surface"),
       ) {
         AudioLiquidGlassCard(
@@ -832,18 +910,7 @@ fun PlayerScreen(
             currentPositionMs = seekingPositionMs
             isSeeking = false
           },
-          onPreviousClick = {
-            val player = activePlayer ?: return@AudioLiquidGlassCard
-            if (player.hasPreviousMediaItem()) {
-              player.seekToPreviousMediaItem()
-            } else if (currentIndex > 0) {
-              player.seekTo(currentIndex - 1, 0L)
-            }
-            val updatedIdx = player.currentMediaItemIndex
-            if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
-              currentIndex = updatedIdx
-            }
-          },
+          onPreviousClick = skipToPreviousTrack,
           onPlayPauseClick = {
             val player = activePlayer ?: return@AudioLiquidGlassCard
             if (player.isPlaying) {
@@ -852,18 +919,7 @@ fun PlayerScreen(
               player.play()
             }
           },
-          onNextClick = {
-            val player = activePlayer ?: return@AudioLiquidGlassCard
-            if (player.hasNextMediaItem()) {
-              player.seekToNextMediaItem()
-            } else if (currentIndex < playlist.lastIndex) {
-              player.seekTo(currentIndex + 1, 0L)
-            }
-            val updatedIdx = player.currentMediaItemIndex
-            if (updatedIdx in playlist.indices && updatedIdx != currentIndex) {
-              currentIndex = updatedIdx
-            }
-          },
+          onNextClick = skipToNextTrack,
           modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 12.dp),
         )
       }
@@ -979,12 +1035,7 @@ fun PlayerScreen(
           gestureOverlayState.gestureOverlayType = GestureOverlayType.NONE
         },
         onPreviousClick = {
-          val player = activePlayer ?: return@VlcBottomControlsBar
-          if (player.hasPreviousMediaItem()) {
-            player.seekToPreviousMediaItem()
-          } else if (currentIndex > 0) {
-            player.seekTo(currentIndex - 1, 0L)
-          }
+          skipToPreviousTrack()
           bumpControlsTimer()
         },
         onPlayPauseClick = {
@@ -997,12 +1048,7 @@ fun PlayerScreen(
           bumpControlsTimer()
         },
         onNextClick = {
-          val player = activePlayer ?: return@VlcBottomControlsBar
-          if (player.hasNextMediaItem()) {
-            player.seekToNextMediaItem()
-          } else if (currentIndex < playlist.lastIndex) {
-            player.seekTo(currentIndex + 1, 0L)
-          }
+          skipToNextTrack()
           bumpControlsTimer()
         },
         onResizeModeClick = {

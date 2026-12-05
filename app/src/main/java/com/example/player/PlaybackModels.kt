@@ -4,6 +4,7 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import com.example.media.AudioItem
 import com.example.media.VideoItem
 import java.util.Locale
@@ -11,6 +12,7 @@ import java.util.Locale
 private const val MEDIA_EXTRA_MIME_TYPE = "com.example.player.EXTRA_MIME_TYPE"
 private const val MEDIA_EXTRA_DISPLAY_NAME = "com.example.player.EXTRA_DISPLAY_NAME"
 private const val MEDIA_EXTRA_ARTIST = "com.example.player.EXTRA_ARTIST"
+const val MEDIA_METADATA_EXTRA_MIME_TYPE = "mime_type"
 
 data class PlayableItem(
   val uri: Uri,
@@ -89,6 +91,11 @@ fun buildExoMediaItem(item: PlayableItem): MediaItem {
   if (!item.artist.isNullOrBlank()) {
     metadataBuilder.setArtist(item.artist)
   }
+  if (!item.mimeTypeOverride.isNullOrBlank()) {
+    metadataBuilder.setExtras(
+      Bundle().apply { putString(MEDIA_METADATA_EXTRA_MIME_TYPE, item.mimeTypeOverride) }
+    )
+  }
   val builder =
     MediaItem.Builder()
       .setMediaId(item.uri.toString())
@@ -107,35 +114,54 @@ fun buildExoMediaItem(item: PlayableItem): MediaItem {
 }
 
 fun resolveMediaItemForPlayback(mediaItem: MediaItem): MediaItem {
-  val extras = mediaItem.requestMetadata.extras
+  val requestExtras = mediaItem.requestMetadata.extras
+  val metadataExtras = mediaItem.mediaMetadata.extras
   val resolvedUri = mediaItem.localConfiguration?.uri ?: mediaItem.requestMetadata.mediaUri
   val resolvedMimeType =
-    mediaItem.localConfiguration?.mimeType ?: extras?.getString(MEDIA_EXTRA_MIME_TYPE)
+    mediaItem.localConfiguration?.mimeType?.takeIf { it.isNotBlank() }
+      ?: metadataExtras?.getString(MEDIA_METADATA_EXTRA_MIME_TYPE)?.takeIf { it.isNotBlank() }
+      ?: requestExtras?.getString(MEDIA_EXTRA_MIME_TYPE)?.takeIf { it.isNotBlank() }
   val resolvedTitle =
     mediaItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }
-      ?: extras?.getString(MEDIA_EXTRA_DISPLAY_NAME)
+      ?: requestExtras?.getString(MEDIA_EXTRA_DISPLAY_NAME)
   val resolvedArtist =
     mediaItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }
-      ?: extras?.getString(MEDIA_EXTRA_ARTIST)
+      ?: requestExtras?.getString(MEDIA_EXTRA_ARTIST)
 
-  val builder = mediaItem.buildUpon()
+  val builder =
+    MediaItem.Builder()
+      .setMediaId(mediaItem.mediaId)
+      .setRequestMetadata(mediaItem.requestMetadata)
   if (resolvedUri != null) {
     builder.setUri(resolvedUri)
   }
   if (!resolvedMimeType.isNullOrBlank()) {
     builder.setMimeType(resolvedMimeType)
+  } else {
+    builder.setMimeType(null)
   }
-  if (!resolvedTitle.isNullOrBlank() || !resolvedArtist.isNullOrBlank()) {
-    val metadataBuilder = mediaItem.mediaMetadata.buildUpon()
-    if (!resolvedTitle.isNullOrBlank()) {
-      metadataBuilder.setTitle(resolvedTitle)
-    }
-    if (!resolvedArtist.isNullOrBlank()) {
-      metadataBuilder.setArtist(resolvedArtist)
-    }
-    builder.setMediaMetadata(metadataBuilder.build())
+  val metadataBuilder = mediaItem.mediaMetadata.buildUpon()
+  if (!resolvedTitle.isNullOrBlank()) {
+    metadataBuilder.setTitle(resolvedTitle)
   }
+  if (!resolvedArtist.isNullOrBlank()) {
+    metadataBuilder.setArtist(resolvedArtist)
+  }
+  builder.setMediaMetadata(metadataBuilder.build())
   return builder.build()
+}
+
+fun shouldRetryWithoutMimeTypeOverride(
+  errorCode: Int,
+  activeItem: PlayableItem?,
+  currentIndex: Int,
+  retriedIndices: Set<Int>,
+): Boolean {
+  if (activeItem == null || activeItem.mimeTypeOverride.isNullOrBlank()) return false
+  if (currentIndex in retriedIndices) return false
+  return errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+    errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+    errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
 }
 
 fun VideoItem.toPlayableItem(): PlayableItem =
